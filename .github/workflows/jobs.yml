@@ -1,0 +1,36 @@
+name: Collect and post jobs
+
+# Manual run only for now. We add a schedule after the scraper works.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "test = 4 sample texts, live = real websites"
+        type: choice
+        default: test
+        options:
+          - test
+          - live
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - run: python main.py
+        env:
+          MODE: ${{ github.event.inputs.mode || 'test' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
