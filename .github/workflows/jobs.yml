@@ -5,11 +5,12 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "test = 4 sample texts, live = real websites"
+        description: "test = 4 sample texts, probe = only look at sources, live = collect and post"
         type: choice
         default: test
         options:
           - test
+          - probe
           - live
 
 jobs:
