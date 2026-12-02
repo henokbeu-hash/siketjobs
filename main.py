@@ -36,6 +36,7 @@ MODELS = [
 ]
 
 MAX_POSTS_PER_RUN = 10
+MAX_AI_CALLS_PER_RUN = 15  # protects the free AI limit; the rest waits for the next run
 SCAM_WORDS = [
     "registration fee", "processing fee", "pay a fee", "send money",
     "deposit required", "pay to apply",
@@ -82,10 +83,9 @@ SAMPLE_JOBS = [
 
 # ---------- Collect ----------
 def collect_real():
-    """TODO: add the first Ethiopian job website here.
-    Must return a list like [{"source_url": "...", "text": "..."}]."""
-    print("No website scraper added yet.")
-    return []
+    import scrapers  # scrapers.py in the same folder
+
+    return scrapers.collect_all(url_seen)
 
 
 # ---------- AI ----------
@@ -191,6 +191,32 @@ def mark_posted(job_id):
     r.raise_for_status()
 
 
+def url_seen(url):
+    """True if this link was already processed (saved, rejected or duplicate)."""
+    if MODE == "test":
+        return False
+    r = requests.get(
+        f"{SB_URL}/rest/v1/seen_urls",
+        headers=SB_HEADERS,
+        params={"url": f"eq.{url}", "select": "url"},
+        timeout=30,
+    )
+    r.raise_for_status()
+    return len(r.json()) > 0
+
+
+def mark_seen(url):
+    if MODE == "test":
+        return
+    r = requests.post(
+        f"{SB_URL}/rest/v1/seen_urls",
+        headers={**SB_HEADERS, "Prefer": "resolution=ignore-duplicates"},
+        json={"url": url},
+        timeout=30,
+    )
+    r.raise_for_status()
+
+
 # ---------- Telegram ----------
 def esc(value):
     return html.escape(str(value))
@@ -258,28 +284,35 @@ def post_pending():
 
 # ---------- Main ----------
 def main():
+    if MODE == "probe":  # only look at the sources, no AI, no saving, no posting
+        import scrapers
+
+        scrapers.probe()
+        return
+
     raw_jobs = SAMPLE_JOBS if MODE == "test" else collect_real()
     print(f"Mode: {MODE}. Texts to process: {len(raw_jobs)}")
     stats = {"saved": 0, "duplicate": 0, "rejected": 0, "ai_failed": 0}
 
-    for item in raw_jobs:
+    for item in raw_jobs[:MAX_AI_CALLS_PER_RUN]:
         job = call_gemini(item["text"])
         time.sleep(4)  # be gentle with free-tier limits
         if job is None:
             stats["ai_failed"] += 1
-            continue
+            continue  # not marked as seen, so it is tried again next run
         reason = validate(job)
         if reason:
             print(f"Rejected ({reason}):", str(job.get("title")))
             stats["rejected"] += 1
-            continue
-        job_hash = make_hash(job)
-        if job_exists(job_hash):
-            print("Duplicate:", job.get("title"))
-            stats["duplicate"] += 1
-            continue
-        save_job(job, job_hash, item["source_url"])
-        stats["saved"] += 1
+        else:
+            job_hash = make_hash(job)
+            if job_exists(job_hash):
+                print("Duplicate:", job.get("title"))
+                stats["duplicate"] += 1
+            else:
+                save_job(job, job_hash, item["source_url"])
+                stats["saved"] += 1
+        mark_seen(item["source_url"])
 
     posted = post_pending()
     print("Done.", stats, "posted:", posted)
