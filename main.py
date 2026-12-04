@@ -1,32 +1,40 @@
-"""BEU job bot - version 1.
+"""Siket Jobs bot - version 2.
 
-Flow: collect job text -> Gemini extracts JSON -> Python checks it ->
-Supabase saves it (and stops duplicates) -> Telegram posts it.
+Flow: collect text -> Gemini rewrites it as clean JSON -> Python cleans and checks it
+-> Supabase saves it (and stops duplicates) -> Telegram gets a branded image card with
+ONE link to our own website. The official employer apply link/email is saved for the
+website only, and aggregator links never leave this script.
 
-MODE=test  uses 4 sample texts (no websites needed) to prove everything works.
-MODE=live  uses collect_real(), where we will add the first website.
+MODE=test   sample texts, NO Supabase. Cards go to the test channel (use only while
+            the channel is private).
+MODE=probe  only look at the sources.
+MODE=live   collect, save and post.
 """
 import datetime as dt
 import hashlib
-import html
 import json
 import os
 import re
 import sys
 import time
+from html import escape
+from urllib.parse import urlparse
 
 import requests
 
-# ---------- Settings (all secrets come from GitHub Secrets) ----------
+import card
+
+# ---------- Settings (secrets come from GitHub Secrets) ----------
 TG_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TG_CHAT = os.environ["TELEGRAM_CHANNEL_ID"]
 SB_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SB_KEY = os.environ["SUPABASE_KEY"]
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "")  # optional: your own chat for error alerts
+SITE_URL = (os.environ.get("SITE_URL") or "https://siket-jobs-nmw8.vercel.app").rstrip("/")
+AUTO_PUBLISH = os.environ.get("AUTO_PUBLISH", "false").lower() == "true"
 MODE = os.environ.get("MODE", "test")
 
-# Tried in this order. Change with the GEMINI_MODELS variable if Google renames models.
 MODELS = [
     m.strip()
     for m in os.environ.get(
@@ -37,6 +45,25 @@ MODELS = [
 
 MAX_POSTS_PER_RUN = 10
 MAX_AI_CALLS_PER_RUN = 15  # protects the free AI limit; the rest waits for the next run
+
+CATEGORIES = [
+    "Banking & Finance", "Information Technology", "Engineering", "Healthcare",
+    "Education", "NGO & Development", "Marketing & Sales", "Administration", "Other",
+]
+JOB_TYPES = ["Full-time", "Part-time", "Contract", "Internship", "Volunteer"]
+
+# Links from these domains are NEVER saved or posted. Add more here any time.
+BLOCKED_DOMAINS = [
+    "ethiojobs.net", "ethiojobs.com", "ethiopianreporterjobs.com", "palmjobs.et",
+    "geezjobs.com", "geezjobs.net", "hahu.jobs", "hahujobs.com", "jobsinethiopia.net",
+    "t.me", "telegram.me", "telegram.org", "facebook.com", "fb.com", "instagram.com",
+    "bit.ly", "tinyurl.com", "wa.me", "whatsapp.com",
+]
+# Names of other job boards are removed from any text.
+BLOCKED_NAMES = [
+    "ethiojobs", "palm jobs", "palmjobs", "geez jobs", "geezjobs",
+    "ethiopian reporter jobs", "ethiopianreporterjobs", "hahu jobs", "hahujobs",
+]
 SCAM_WORDS = [
     "registration fee", "processing fee", "pay a fee", "send money",
     "deposit required", "pay to apply",
@@ -44,39 +71,74 @@ SCAM_WORDS = [
 
 SB_HEADERS = {"apikey": SB_KEY, "Content-Type": "application/json"}
 
-PROMPT = """You extract job vacancy data from text.
-Return ONLY one JSON object with these keys:
-title, company, location, deadline (format YYYY-MM-DD, or null),
-qualifications (short text, or null), apply_link (a URL, or null),
-is_job (true or false).
-Rules: never invent data, use null when something is missing, keep names in
-their original language, and set is_job to false if the text is not a real
-job vacancy.
+PROMPT = """You are the editor of Siket Jobs, a clean and trusted job site in Ethiopia.
+Read the vacancy text below and return ONLY one JSON object with these keys:
+
+is_job: true or false (false if the text is not a real vacancy)
+title: short professional job title, in English
+company: the employer's name
+location: city or region (for example "Addis Ababa"), or null
+deadline: closing date as YYYY-MM-DD, or null
+category: exactly one of: __CATEGORIES__
+job_type: exactly one of: __JOB_TYPES__, or null
+summary: ONE clear sentence (max 30 words) about the role
+full_description: 2 to 4 sentences about the role and the employer, in your own words
+responsibilities: main duties, one per line, each line starting with "- ", or null
+requirements: qualifications and experience, one per line, each line starting with "- ", or null
+how_to_apply: the employer's own application instructions in 1 to 3 sentences, or null
+official_apply_link: the EMPLOYER's own application web address, or null
+official_apply_email: the EMPLOYER's own application email address, or null
+
+Writing rules:
+- Rewrite everything in your own clear, professional, friendly English. Never copy
+  sentences from the text. Translate Amharic to English; keep names of people,
+  companies and places as they are.
+- Do not invent anything. Use null when the text does not say it.
+- Remove hashtags, emojis, @usernames, Telegram channel names, "join us" lines, ads,
+  and any mention of job boards or other websites that only republish vacancies.
+- official_apply_link and official_apply_email must belong to the employer itself.
+  If the only link in the text is a job board, a Telegram link or a social page,
+  use null for the link.
+- If the employer asks people to apply in person or by post, explain that in
+  how_to_apply (office address, floor, dates) exactly as the text says.
 
 TEXT:
-"""
+""".replace("__CATEGORIES__", ", ".join(CATEGORIES)).replace("__JOB_TYPES__", ", ".join(JOB_TYPES))
 
 SAMPLE_JOBS = [
     {
-        "source_url": "https://example.com/job/1",
-        "text": "VACANCY: Accountant. Test Company PLC is looking for an Accountant in "
-                "Addis Ababa. Requirements: BA degree in Accounting, 2 years experience. "
-                "Deadline: 31 December 2027. Apply at https://example.com/apply/accountant",
+        "source_name": "sample",
+        "source_url": "https://example.com/1",
+        "text": "#VACANCY Senior Accountant at Test Bank S.C., Addis Ababa. Requirements: BA in "
+                "Accounting, 4 years experience. Duties: prepare monthly financial reports, "
+                "reconcile accounts. Deadline: 31 December 2027. Send your CV to "
+                "careers@testbank.example. Join our channel @ethio_job_vacancy1 for more jobs! "
+                "Found on https://palmjobs.et/jobs/123",
     },
-    {  # same job, different words -> should be skipped as duplicate
-        "source_url": "https://example.com/job/2",
-        "text": "Job opening - Accountant (Test Company PLC), Addis Ababa. Needs a BA in "
-                "Accounting and 2 years of experience. Last day to apply: 31/12/2027. "
-                "Apply: https://example.com/apply/accountant",
+    {  # same job in other words -> duplicate
+        "source_name": "sample",
+        "source_url": "https://example.com/2",
+        "text": "Test Bank S.C. is hiring a Senior Accountant in Addis Ababa. Needs a BA in "
+                "Accounting and 4 years of experience. Last day to apply: 31/12/2027. "
+                "Email careers@testbank.example",
     },
-    {  # not a job -> should be rejected
-        "source_url": "https://example.com/news/3",
+    {  # not a job
+        "source_name": "sample",
+        "source_url": "https://example.com/3",
         "text": "Happy new year to all our followers! Follow our page for more news.",
     },
-    {  # expired -> should be rejected
-        "source_url": "https://example.com/job/4",
+    {  # expired
+        "source_name": "sample",
+        "source_url": "https://example.com/4",
         "text": "Driver wanted at Old Transport PLC, Adama. Driving license required. "
-                "Deadline: 01 January 2020. Apply at https://example.com/apply/driver",
+                "Deadline: 01 January 2020. Email jobs@oldtransport.example",
+    },
+    {  # only a job-board link, no official way to apply -> rejected
+        "source_name": "sample",
+        "source_url": "https://example.com/5",
+        "text": "Marketing Officer needed at Sample Foods PLC, Hawassa. BA in Marketing, 2 "
+                "years experience. Deadline: 20 December 2027. Apply here: "
+                "https://palmjobs.et/jobs/456",
     },
 ]
 
@@ -102,7 +164,7 @@ def call_gemini(text):
                 url,
                 headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
                 json=body,
-                timeout=60,
+                timeout=90,
             )
         except requests.RequestException as e:
             last_error = f"{model}: network error {type(e).__name__}"
@@ -126,16 +188,106 @@ def call_gemini(text):
     return None
 
 
-# ---------- Python checks (no AI needed) ----------
+# ---------- Cleaning (Python, no AI) ----------
+URL_RE = re.compile(
+    r"https?://[^\s)>\]]+|www\.[^\s)>\]]+|\b(?:t\.me|telegram\.me)/[^\s)>\]]+", re.I
+)
+NAMES_RE = re.compile("|".join(re.escape(n) for n in BLOCKED_NAMES), re.I)
+EMAIL_RE = re.compile(r"^[\w.+-]+@[\w-]+(\.[\w-]+)+$")
+
+
+def domain_of(value):
+    text = value.strip()
+    if "://" not in text:
+        text = "http://" + text
+    host = urlparse(text).netloc.lower().split("@")[-1].split(":")[0]
+    return host[4:] if host.startswith("www.") else host
+
+
+def is_blocked(value):
+    domain = domain_of(value)
+    return any(domain == b or domain.endswith("." + b) for b in BLOCKED_DOMAINS)
+
+
+def clean_text(value):
+    """Remove blocked links, hashtags, @mentions and job-board names from a text."""
+    if not value:
+        return None
+    text = URL_RE.sub(lambda m: "" if is_blocked(m.group(0)) else m.group(0), str(value))
+    text = re.sub(r"(?<!\w)#\w+", "", text)
+    text = re.sub(r"(?<![\w.])@\w{3,}", "", text)
+    text = NAMES_RE.sub("", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip() or None
+
+
+def as_text(value):
+    if value is None:
+        return None
+    if isinstance(value, list):
+        value = "\n".join(
+            f"- {str(v).strip().lstrip('-• ').strip()}" for v in value if str(v).strip()
+        )
+    return str(value).strip() or None
+
+
+def clean_link(value):
+    if not value:
+        return None
+    url = str(value).strip().strip("<>()[]\"'")
+    if url.lower().startswith("www."):
+        url = "https://" + url
+    if not re.match(r"https?://", url, re.I):
+        return None
+    return None if is_blocked(url) else url
+
+
+def clean_email(value):
+    if not value:
+        return None
+    email = str(value).strip().strip("<>()[]\"',;.").lower()
+    if not EMAIL_RE.match(email):
+        return None
+    return None if is_blocked(email.split("@")[1]) else email
+
+
+def clean_job(raw):
+    if not isinstance(raw, dict):
+        return None
+    job = {"is_job": bool(raw.get("is_job"))}
+    for key in ("title", "company", "location"):
+        text = clean_text(raw.get(key))
+        job[key] = text.replace("\n", " ")[:150] if text else None
+    job["deadline"] = str(raw["deadline"])[:10] if raw.get("deadline") else None
+    for key, limit in (
+        ("summary", 300), ("full_description", 2500), ("responsibilities", 2500),
+        ("requirements", 2500), ("how_to_apply", 800),
+    ):
+        text = clean_text(as_text(raw.get(key)))
+        job[key] = text[:limit] if text else None
+    job["category"] = raw.get("category") if raw.get("category") in CATEGORIES else "Other"
+    job["job_type"] = raw.get("job_type") if raw.get("job_type") in JOB_TYPES else None
+    job["official_apply_link"] = clean_link(raw.get("official_apply_link"))
+    job["official_apply_email"] = clean_email(raw.get("official_apply_email"))
+    return job
+
+
 def validate(job):
-    if not isinstance(job, dict) or not job.get("is_job"):
+    """Return None if the job is good, otherwise the reason it is rejected."""
+    if not job or not job["is_job"]:
         return "not a job"
-    if not job.get("title") or not job.get("company"):
+    if not job["title"] or not job["company"]:
         return "missing title or company"
-    deadline = job.get("deadline")
-    if deadline:
+    if not (job["summary"] or job["full_description"]):
+        return "no description"
+    has_instructions = bool(job["how_to_apply"] and len(job["how_to_apply"]) >= 20)
+    if not (job["official_apply_link"] or job["official_apply_email"] or has_instructions):
+        return "no official way to apply"
+    if job["deadline"]:
         try:
-            if dt.date.fromisoformat(str(deadline)) < dt.date.today():
+            if dt.date.fromisoformat(job["deadline"]) < dt.date.today():
                 return "expired"
         except ValueError:
             job["deadline"] = None
@@ -148,9 +300,14 @@ def validate(job):
 def make_hash(job):
     parts = []
     for key in ("title", "company", "deadline"):
-        value = re.sub(r"\W+", " ", str(job.get(key) or "").lower()).strip()
-        parts.append(value)
+        parts.append(re.sub(r"\W+", " ", str(job.get(key) or "").lower()).strip())
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
+
+
+def make_slug(job, job_hash):
+    base = re.sub(r"[^a-z0-9]+", "-", f"{job['title']} {job['company']}".lower())
+    base = base.strip("-")[:60].strip("-")
+    return f"{base or 'job'}-{job_hash[:6]}"
 
 
 # ---------- Supabase ----------
@@ -165,17 +322,29 @@ def job_exists(job_hash):
     return len(r.json()) > 0
 
 
-def save_job(job, job_hash, source_url):
+def save_job(job, job_hash, source_url, source_name):
     row = {
         "job_hash": job_hash,
-        "title": job.get("title"),
-        "company": job.get("company"),
-        "location": job.get("location"),
-        "deadline": job.get("deadline"),
-        "apply_link": job.get("apply_link"),
+        "slug": make_slug(job, job_hash),
+        "title": job["title"],
+        "company": job["company"],
+        "location": job["location"],
+        "deadline": job["deadline"],
+        "summary": job["summary"],
+        "full_description": job["full_description"],
+        "requirements": job["requirements"],
+        "responsibilities": job["responsibilities"],
+        "how_to_apply": job["how_to_apply"],
+        "official_apply_link": job["official_apply_link"],
+        "official_apply_email": job["official_apply_email"],
+        "job_type": job["job_type"],
+        "category": job["category"],
+        "source_name": source_name,
         "source_url": source_url,
-        "description": job.get("qualifications"),
+        "is_published": AUTO_PUBLISH,
     }
+    if AUTO_PUBLISH:
+        row["published_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
     r = requests.post(f"{SB_URL}/rest/v1/jobs", headers=SB_HEADERS, json=row, timeout=30)
     r.raise_for_status()
 
@@ -193,8 +362,6 @@ def mark_posted(job_id):
 
 def url_seen(url):
     """True if this link was already processed (saved, rejected or duplicate)."""
-    if MODE == "test":
-        return False
     r = requests.get(
         f"{SB_URL}/rest/v1/seen_urls",
         headers=SB_HEADERS,
@@ -206,8 +373,6 @@ def url_seen(url):
 
 
 def mark_seen(url):
-    if MODE == "test":
-        return
     r = requests.post(
         f"{SB_URL}/rest/v1/seen_urls",
         headers={**SB_HEADERS, "Prefer": "resolution=ignore-duplicates"},
@@ -218,22 +383,14 @@ def mark_seen(url):
 
 
 # ---------- Telegram ----------
-def esc(value):
-    return html.escape(str(value))
-
-
-def format_post(j):
-    lines = [f"<b>{esc(j['title'])}</b>", f"🏢 {esc(j['company'])}"]
-    if j.get("location"):
-        lines.append(f"📍 {esc(j['location'])}")
-    if j.get("deadline"):
-        lines.append(f"⏰ Deadline: {esc(j['deadline'])}")
-    if j.get("description"):
-        lines.append(f"📋 {esc(str(j['description'])[:600])}")
-    link = j.get("apply_link") or j.get("source_url")
-    if link and str(link).startswith("http"):
-        lines.append(f'🔗 <a href="{html.escape(link, quote=True)}">Apply / details</a>')
-    return "\n\n".join(lines)
+def build_caption(job, link):
+    lines = [f"<b>{escape(job['title'])}</b>", f"🏢 {escape(job['company'])}"]
+    if job.get("location"):
+        lines.append(f"📍 {escape(job['location'])}")
+    lines.append(f"⏰ Deadline: {escape(card.pretty_date(job.get('deadline')))}")
+    lines.append("")
+    lines.append(f'👉 <a href="{escape(link, quote=True)}">Read full details &amp; Apply on Siket Jobs</a>')
+    return "\n".join(lines)
 
 
 def send_telegram(text, chat_id=None):
@@ -251,6 +408,10 @@ def send_telegram(text, chat_id=None):
     except requests.RequestException as e:
         print("Telegram network error:", type(e).__name__)
         return False
+    return telegram_ok(r)
+
+
+def telegram_ok(r):
     if r.status_code == 429:
         wait = r.json().get("parameters", {}).get("retry_after", 10)
         time.sleep(int(wait) + 1)
@@ -260,13 +421,37 @@ def send_telegram(text, chat_id=None):
     return r.ok
 
 
+def send_job(job, link, chat_id=None):
+    """Branded image card + short caption with ONE link to our website."""
+    caption = build_caption(job, link)
+    try:
+        png = card.build_card(job, SITE_URL)
+    except Exception as e:  # never lose a job because of a picture problem
+        print("Card failed, sending text only:", type(e).__name__, e)
+        return send_telegram(caption, chat_id)
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto",
+            data={"chat_id": chat_id or TG_CHAT, "caption": caption, "parse_mode": "HTML"},
+            files={"photo": ("job.png", png, "image/png")},
+            timeout=60,
+        )
+    except requests.RequestException as e:
+        print("Telegram network error:", type(e).__name__)
+        return False
+    return telegram_ok(r)
+
+
 def post_pending():
-    """Post every saved job that was not posted yet (also retries old failures)."""
+    """Post saved jobs that are published on the website but not yet on Telegram."""
     r = requests.get(
         f"{SB_URL}/rest/v1/jobs",
         headers=SB_HEADERS,
         params={
+            "select": "id,slug,title,company,location,deadline,category",
             "posted_to_telegram": "eq.false",
+            "is_published": "eq.true",
+            "slug": "not.is.null",
             "order": "created_at.asc",
             "limit": str(MAX_POSTS_PER_RUN),
         },
@@ -275,7 +460,7 @@ def post_pending():
     r.raise_for_status()
     posted = 0
     for j in r.json():
-        if send_telegram(format_post(j)):
+        if send_job(j, f"{SITE_URL}/jobs/{j['slug']}"):
             mark_posted(j["id"])
             posted += 1
         time.sleep(3)
@@ -283,39 +468,72 @@ def post_pending():
 
 
 # ---------- Main ----------
-def main():
-    if MODE == "probe":  # only look at the sources, no AI, no saving, no posting
-        import scrapers
+def process_text(text):
+    """Text -> (clean job or None, reject reason or None, ai_failed flag)."""
+    raw = call_gemini(text)
+    time.sleep(4)  # be gentle with free-tier limits
+    if raw is None:
+        return None, None, True
+    job = clean_job(raw)
+    return job, validate(job), False
 
-        scrapers.probe()
-        return
 
-    raw_jobs = SAMPLE_JOBS if MODE == "test" else collect_real()
-    print(f"Mode: {MODE}. Texts to process: {len(raw_jobs)}")
+def run_test():
+    print(f"TEST mode: no Supabase. Cards go to the test channel. Site link: {SITE_URL}/jobs")
+    seen_hashes = set()
+    for item in SAMPLE_JOBS:
+        job, reason, failed = process_text(item["text"])
+        if failed:
+            print("AI failed for", item["source_url"])
+            continue
+        if reason:
+            print(f"Rejected ({reason}):", item["source_url"])
+            continue
+        job_hash = make_hash(job)
+        if job_hash in seen_hashes:
+            print("Duplicate:", job["title"])
+            continue
+        seen_hashes.add(job_hash)
+        job["title"] = f"{job['title']} (TEST)"
+        print("OK, sending card:", job["title"], "| apply:", job["official_apply_email"] or job["official_apply_link"])
+        send_job(job, f"{SITE_URL}/jobs")
+        time.sleep(3)
+
+
+def run_live():
+    raw_jobs = collect_real()
+    print(f"Texts to process: {len(raw_jobs)}")
     stats = {"saved": 0, "duplicate": 0, "rejected": 0, "ai_failed": 0}
-
     for item in raw_jobs[:MAX_AI_CALLS_PER_RUN]:
-        job = call_gemini(item["text"])
-        time.sleep(4)  # be gentle with free-tier limits
-        if job is None:
+        job, reason, failed = process_text(item["text"])
+        if failed:
             stats["ai_failed"] += 1
             continue  # not marked as seen, so it is tried again next run
-        reason = validate(job)
         if reason:
-            print(f"Rejected ({reason}):", str(job.get("title")))
+            print(f"Rejected ({reason}):", item["source_url"])
             stats["rejected"] += 1
         else:
             job_hash = make_hash(job)
             if job_exists(job_hash):
-                print("Duplicate:", job.get("title"))
+                print("Duplicate:", job["title"])
                 stats["duplicate"] += 1
             else:
-                save_job(job, job_hash, item["source_url"])
+                save_job(job, job_hash, item["source_url"], item.get("source_name"))
                 stats["saved"] += 1
         mark_seen(item["source_url"])
-
     posted = post_pending()
-    print("Done.", stats, "posted:", posted)
+    print("Done.", stats, "posted:", posted, "| auto-publish:", AUTO_PUBLISH)
+
+
+def main():
+    if MODE == "probe":
+        import scrapers
+
+        scrapers.probe()
+    elif MODE == "test":
+        run_test()
+    else:
+        run_live()
 
 
 if __name__ == "__main__":
