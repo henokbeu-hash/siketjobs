@@ -5,13 +5,17 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "test = 4 sample texts, probe = only look at sources, live = collect and post"
+        description: "test = sample texts to the test channel, probe = only look at sources, live = collect and post"
         type: choice
         default: test
         options:
           - test
           - probe
           - live
+
+concurrency:
+  group: jobs-bot
+  cancel-in-progress: false
 
 jobs:
   run:
@@ -35,3 +39,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+          SITE_URL: ${{ vars.SITE_URL || 'https://siket-jobs-nmw8.vercel.app' }}
+          AUTO_PUBLISH: ${{ vars.AUTO_PUBLISH || 'false' }}
+          ENABLED_SOURCES: ${{ vars.ENABLED_SOURCES || 'palmjobs,ethio_job_vacancy1,geezjobs_ethiopia' }}
