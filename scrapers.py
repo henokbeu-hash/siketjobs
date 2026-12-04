@@ -4,6 +4,7 @@
 processed, so we do not download it or send it to the AI again.
 """
 import json
+import os
 import re
 import time
 from itertools import zip_longest
@@ -15,7 +16,10 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; BEUJobsBot/1.0)"}
 
 PALM_BASE = "https://palmjobs.et"
 REPORTER_BASE = "https://www.ethiopianreporterjobs.com"
-TELEGRAM_CHANNELS = ["ethiojobsofficial", "ethio_job_vacancy1", "geezjobs_ethiopia"]
+# Default sources. Change them without editing code: set the GitHub variable ENABLED_SOURCES,
+# for example  palmjobs,ethio_job_vacancy1  ("palmjobs" is the website, every other name is
+# a public Telegram channel).
+DEFAULT_SOURCES = "palmjobs,ethio_job_vacancy1,geezjobs_ethiopia"
 MAX_PER_SOURCE = 15
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -69,7 +73,7 @@ def collect_palmjobs(skip):
             continue
         page = fetch(url)
         if page:
-            items.append({"source_url": url, "text": page_to_text(page)})
+            items.append({"source_url": url, "source_name": "palmjobs.et", "text": page_to_text(page)})
         time.sleep(1)
         if len(items) >= MAX_PER_SOURCE:
             break
@@ -98,16 +102,26 @@ def collect_telegram(channel, skip):
         links = [a["href"] for a in body.find_all("a", href=True) if a["href"].startswith("http")]
         if links:
             text += "\nLinks: " + " ".join(links[:5])
-        items.append({"source_url": url, "text": text})
+        items.append({"source_url": url, "source_name": f"telegram:{channel}", "text": text})
     items = items[::-1][:MAX_PER_SOURCE]  # newest first
     print(f"telegram {channel}: {len(items)} new")
     return items
 
 
+def enabled_sources():
+    raw = os.environ.get("ENABLED_SOURCES") or DEFAULT_SOURCES
+    return [name.strip().lstrip("@") for name in raw.split(",") if name.strip()]
+
+
 def collect_all(skip):
-    lists = [collect_palmjobs(skip)]
-    for channel in TELEGRAM_CHANNELS:
-        lists.append(collect_telegram(channel, skip))
+    names = enabled_sources()
+    print("Sources:", ", ".join(names))
+    lists = []
+    for name in names:
+        if name == "palmjobs":
+            lists.append(collect_palmjobs(skip))
+        else:
+            lists.append(collect_telegram(name, skip))
     # mix the sources so one source cannot use all the AI calls of a run
     mixed = [item for group in zip_longest(*lists) for item in group if item]
     print(f"Total new texts: {len(mixed)}")
@@ -136,7 +150,7 @@ def probe():
         print("   job links found:", len(set(re.findall(r"/jobs/(" + UUID + ")", page))))
     show(PALM_BASE + "/robots.txt")
 
-    for channel in TELEGRAM_CHANNELS:
+    for channel in [n for n in enabled_sources() if n != "palmjobs"]:
         page = show(f"https://t.me/s/{channel}", lines=0)
         if page:
             print("   messages found:", page.count("tgme_widget_message_wrap"))
