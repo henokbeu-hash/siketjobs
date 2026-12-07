@@ -108,7 +108,7 @@ def draw_logo(img, draw, x, y):
 
 
 def build_card(job, site_text=None):
-    site_text = site_text or os.environ.get("SITE_URL", "https://siket-jobs-nmw8.vercel.app")
+    site_text = site_text or os.environ.get("SITE_URL", "https://siketjobs.et")
     site_text = site_text.replace("https://", "").replace("http://", "").rstrip("/")
 
     img = Image.new("RGB", (SIZE, SIZE), BLUE_TOP)
