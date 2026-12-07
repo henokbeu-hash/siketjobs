@@ -1,7 +1,11 @@
 name: Collect and post jobs
 
-# Manual run only for now. We add a schedule after the scraper works.
+# Runs by itself 5 times a day (cron uses UTC; Ethiopia is UTC+3):
+#   03:00, 06:00, 09:00, 12:00, 15:00 UTC = 06:00, 09:00, 12:00, 15:00, 18:00 Ethiopia time.
+# You can still start it by hand with "Run workflow" and choose test / probe / live.
 on:
+  schedule:
+    - cron: "0 3,6,9,12,15 * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -33,13 +37,13 @@ jobs:
 
       - run: python main.py
         env:
-          MODE: ${{ github.event.inputs.mode || 'test' }}
+          MODE: ${{ github.event.inputs.mode || 'live' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
-          SITE_URL: ${{ vars.SITE_URL || 'https://siket-jobs-nmw8.vercel.app' }}
+          SITE_URL: ${{ vars.SITE_URL || 'https://siketjobs.et' }}
           AUTO_PUBLISH: ${{ vars.AUTO_PUBLISH || 'false' }}
-          ENABLED_SOURCES: ${{ vars.ENABLED_SOURCES || 'palmjobs,ethio_job_vacancy1,geezjobs_ethiopia' }}
+          ENABLED_SOURCES: ${{ vars.ENABLED_SOURCES || 'ethiojobshub,palmjobs,ethio_job_vacancy1,geezjobs_ethiopia' }}
