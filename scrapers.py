@@ -7,7 +7,9 @@ import json
 import os
 import re
 import time
+import xml.etree.ElementTree as ET
 from itertools import zip_longest
+from urllib.parse import urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -16,10 +18,11 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; BEUJobsBot/1.0)"}
 
 PALM_BASE = "https://palmjobs.et"
 REPORTER_BASE = "https://www.ethiopianreporterjobs.com"
+EJH_BASE = "https://ethiojobshub.com"
 # Default sources. Change them without editing code: set the GitHub variable ENABLED_SOURCES,
-# for example  palmjobs,ethio_job_vacancy1  ("palmjobs" is the website, every other name is
-# a public Telegram channel).
-DEFAULT_SOURCES = "palmjobs,ethio_job_vacancy1,geezjobs_ethiopia"
+# for example  ethiojobshub,palmjobs  ("ethiojobshub" and "palmjobs" are websites, every
+# other name is a public Telegram channel).
+DEFAULT_SOURCES = "ethiojobshub,palmjobs,ethio_job_vacancy1,geezjobs_ethiopia"
 MAX_PER_SOURCE = 15
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -81,6 +84,112 @@ def collect_palmjobs(skip):
     return items
 
 
+# ---------- EthioJobsHub (WordPress: RSS feed first, then the HTML list) ----------
+# The site has a hidden "imunify-bot-check" link at the bottom of every page. It is a trap
+# for crawlers that follow every link. We only follow real post links, never that one.
+EJH_NOT_POSTS = {"about", "contact", "terms-of-service", "privacy-policy", "jobs", "feed",
+                 "category", "tag", "page", "author", "search"}
+EJH_CUT_MARKERS = ("Related Jobs", "Post navigation", "LIVE ON ETCAREERS")
+
+
+def ejh_is_post(url):
+    parsed = urlparse(url)
+    if parsed.netloc.lower().replace("www.", "") != "ethiojobshub.com":
+        return False
+    path = parsed.path.strip("/")
+    if not path or "/" in path:  # posts look like /some-job-title/
+        return False
+    return path not in EJH_NOT_POSTS and not path.startswith("wp-") and "imunify" not in path
+
+
+def cut_markers(text):
+    for marker in EJH_CUT_MARKERS:
+        position = text.find(marker)
+        if position > 200:
+            text = text[:position]
+    return text.strip()
+
+
+def html_to_plain(html_text):
+    soup = BeautifulSoup(html_text, "html.parser")
+    for tag in soup(["script", "style", "nav", "aside", "form", "noscript"]):
+        tag.decompose()
+    return re.sub(r"\n\s*\n+", "\n", soup.get_text("\n")).strip()
+
+
+def ejh_parse_feed(xml_text):
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+    ns = {"content": "http://purl.org/rss/1.0/modules/content/"}
+    posts = []
+    for item in root.iter("item"):
+        url = (item.findtext("link") or "").strip()
+        if url:
+            body = item.findtext("content:encoded", namespaces=ns) or item.findtext("description") or ""
+            posts.append({"url": url, "title": (item.findtext("title") or "").strip(), "html": body})
+    return posts
+
+
+def ejh_article_text(html_text):
+    soup = BeautifulSoup(html_text, "html.parser")
+    body = None
+    for selector in ("div.entry-content", "article .entry-content", "div.post-content", "article", "main"):
+        body = soup.select_one(selector)
+        if body:
+            break
+    if body is None:
+        return None
+    for tag in body(["script", "style", "nav", "aside", "form", "noscript"]):
+        tag.decompose()
+    text = cut_markers(re.sub(r"\n\s*\n+", "\n", body.get_text("\n")))
+    heading = soup.find("h1")
+    return f"{heading.get_text(' ', strip=True) if heading else ''}\n{text}".strip()
+
+
+def collect_ethiojobshub(skip):
+    posts = []
+    feed = fetch(EJH_BASE + "/feed/", quiet=True)
+    if feed:
+        posts = ejh_parse_feed(feed)
+        print(f"ethiojobshub: {len(posts)} posts in the RSS feed")
+    if not posts:  # feed blocked or missing: read the normal list pages
+        for path in ("/", "/jobs/"):
+            page = fetch(EJH_BASE + path)
+            if not page:
+                continue
+            soup = BeautifulSoup(page, "html.parser")
+            for link in soup.select("h2 a[href], h3 a[href]"):
+                url = link["href"].split("#")[0]
+                if ejh_is_post(url) and url not in [p["url"] for p in posts]:
+                    posts.append({"url": url, "title": link.get_text(" ", strip=True), "html": ""})
+        print(f"ethiojobshub: {len(posts)} posts on the list pages")
+    if not posts:
+        print("ethiojobshub: no posts found (the site may be blocking this server, or its layout changed)")
+        return []
+
+    items = []
+    for post in posts:
+        url = post["url"]
+        if not ejh_is_post(url) or skip(url):
+            continue
+        text = None
+        if len(post["html"]) > 400:  # the feed has the full text
+            text = cut_markers(html_to_plain(post["html"]))
+            text = f"{post['title']}\n{text}"
+        else:
+            page = fetch(url)
+            text = ejh_article_text(page) if page else None
+            time.sleep(1.5)
+        if text and len(text) > 150:
+            items.append({"source_url": url, "source_name": "ethiojobshub.com", "text": text})
+        if len(items) >= MAX_PER_SOURCE:
+            break
+    print(f"ethiojobshub: {len(items)} new")
+    return items
+
+
 # ---------- Public Telegram channels (web preview page, no login) ----------
 def collect_telegram(channel, skip):
     page = fetch(f"https://t.me/s/{channel}")
@@ -120,6 +229,8 @@ def collect_all(skip):
     for name in names:
         if name == "palmjobs":
             lists.append(collect_palmjobs(skip))
+        elif name == "ethiojobshub":
+            lists.append(collect_ethiojobshub(skip))
         else:
             lists.append(collect_telegram(name, skip))
     # mix the sources so one source cannot use all the AI calls of a run
@@ -150,7 +261,18 @@ def probe():
         print("   job links found:", len(set(re.findall(r"/jobs/(" + UUID + ")", page))))
     show(PALM_BASE + "/robots.txt")
 
-    for channel in [n for n in enabled_sources() if n != "palmjobs"]:
+    print("\n=== ethiojobshub (we never open its imunify-bot-check link) ===")
+    show(EJH_BASE + "/robots.txt", lines=12)
+    feed = show(EJH_BASE + "/feed/", lines=4)
+    if feed:
+        print("   posts in feed:", len(ejh_parse_feed(feed)))
+    page = show(EJH_BASE + "/", lines=0)
+    if page:
+        soup = BeautifulSoup(page, "html.parser")
+        links = {a["href"].split("#")[0] for a in soup.select("h2 a[href], h3 a[href]")}
+        print("   post links on the home page:", len([u for u in links if ejh_is_post(u)]))
+
+    for channel in [n for n in enabled_sources() if n not in ("palmjobs", "ethiojobshub")]:
         page = show(f"https://t.me/s/{channel}", lines=0)
         if page:
             print("   messages found:", page.count("tgme_widget_message_wrap"))
