@@ -31,7 +31,7 @@ SB_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SB_KEY = os.environ["SUPABASE_KEY"]
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "")  # optional: your own chat for error alerts
-SITE_URL = (os.environ.get("SITE_URL") or "https://siket-jobs-nmw8.vercel.app").rstrip("/")
+SITE_URL = (os.environ.get("SITE_URL") or "https://siketjobs.et").rstrip("/")
 AUTO_PUBLISH = os.environ.get("AUTO_PUBLISH", "false").lower() == "true"
 MODE = os.environ.get("MODE", "test")
 
@@ -45,6 +45,7 @@ MODELS = [
 
 MAX_POSTS_PER_RUN = 10
 MAX_AI_CALLS_PER_RUN = 15  # protects the free AI limit; the rest waits for the next run
+MAX_JOBS_PER_POST = 15  # one announcement (for example a bank) can list many positions
 
 CATEGORIES = [
     "Banking & Finance", "Information Technology", "Engineering", "Healthcare",
@@ -58,11 +59,13 @@ BLOCKED_DOMAINS = [
     "geezjobs.com", "geezjobs.net", "hahu.jobs", "hahujobs.com", "jobsinethiopia.net",
     "t.me", "telegram.me", "telegram.org", "facebook.com", "fb.com", "instagram.com",
     "bit.ly", "tinyurl.com", "wa.me", "whatsapp.com",
+    "ethiojobshub.com", "etcareers.com",
 ]
 # Names of other job boards are removed from any text.
 BLOCKED_NAMES = [
     "ethiojobs", "palm jobs", "palmjobs", "geez jobs", "geezjobs",
     "ethiopian reporter jobs", "ethiopianreporterjobs", "hahu jobs", "hahujobs",
+    "ethiojobshub", "ethio jobs hub", "etcareers", "et careers",
 ]
 SCAM_WORDS = [
     "registration fee", "processing fee", "pay a fee", "send money",
@@ -72,20 +75,25 @@ SCAM_WORDS = [
 SB_HEADERS = {"apikey": SB_KEY, "Content-Type": "application/json"}
 
 PROMPT = """You are the editor of Siket Jobs, a clean and trusted job site in Ethiopia.
-Read the vacancy text below and return ONLY one JSON object with these keys:
+Read the vacancy text below. It can announce ONE position or SEVERAL positions (for
+example a bank listing many roles). Return ONLY one JSON object like {"jobs": [ ... ]}
+with ONE entry per position (maximum 15). If the text is not a vacancy, return {"jobs": []}.
 
-is_job: true or false (false if the text is not a real vacancy)
+Each entry has these keys:
+is_job: true
 title: short professional job title, in English
 company: the employer's name
-location: city or region (for example "Addis Ababa"), or null
+location: the place of work of THIS position (branch, district or city), or null
 deadline: closing date as YYYY-MM-DD, or null
 category: exactly one of: __CATEGORIES__
 job_type: exactly one of: __JOB_TYPES__, or null
 summary: ONE clear sentence (max 30 words) about the role
 full_description: 2 to 4 sentences about the role and the employer, in your own words
 responsibilities: main duties, one per line, each line starting with "- ", or null
-requirements: qualifications and experience, one per line, each line starting with "- ", or null
-how_to_apply: the employer's own application instructions in 1 to 3 sentences, or null
+requirements: qualifications and experience of THIS position, one per line, each line
+  starting with "- ", or null
+how_to_apply: the employer's own application instructions in 1 to 3 sentences, or null.
+  For several positions, give the instructions and the address that apply to THIS position.
 official_apply_link: the EMPLOYER's own application web address, or null
 official_apply_email: the EMPLOYER's own application email address, or null
 
@@ -95,7 +103,8 @@ Writing rules:
   companies and places as they are.
 - Do not invent anything. Use null when the text does not say it.
 - Remove hashtags, emojis, @usernames, Telegram channel names, "join us" lines, ads,
-  and any mention of job boards or other websites that only republish vacancies.
+  and any mention of job boards or other websites that only republish vacancies
+  (also ignore "related jobs" lists and partner banners).
 - official_apply_link and official_apply_email must belong to the employer itself.
   If the only link in the text is a job board, a Telegram link or a social page,
   use null for the link.
@@ -133,6 +142,16 @@ SAMPLE_JOBS = [
         "text": "Driver wanted at Old Transport PLC, Adama. Driving license required. "
                 "Deadline: 01 January 2020. Email jobs@oldtransport.example",
     },
+    {  # one announcement, two positions, apply in person -> two jobs
+        "source_name": "sample",
+        "source_url": "https://example.com/6",
+        "text": "Test Insurance S.C. invites qualified applicants. Position 1: Claims Officer, "
+                "BA in Insurance, 2 years experience, Head Office Addis Ababa. Position 2: "
+                "Driver, 10+2 and 3rd grade license, 1 year experience, Adama Branch. "
+                "Deadline: 15 December 2027. Apply in person with CV and non-returnable "
+                "copies at Test Insurance S.C., HR Department, 3rd Floor, Bole, Addis Ababa. "
+                "RELATED JOBS: Other Bank vacancy. See more on ethiojobshub.com",
+    },
     {  # only a job-board link, no official way to apply -> rejected
         "source_name": "sample",
         "source_url": "https://example.com/5",
@@ -151,6 +170,17 @@ def collect_real():
 
 
 # ---------- AI ----------
+def to_job_list(data):
+    """Accept {"jobs": [...]}, a list, or one object, and always return a list of dicts."""
+    if isinstance(data, dict) and isinstance(data.get("jobs"), list):
+        data = data["jobs"]
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        return []
+    return [d for d in data if isinstance(d, dict)][:MAX_JOBS_PER_POST]
+
+
 def call_gemini(text):
     last_error = None
     for model in MODELS:
@@ -172,10 +202,9 @@ def call_gemini(text):
             continue
         if r.status_code == 200:
             try:
-                data = json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
-                if isinstance(data, list):
-                    data = data[0] if data else None
-                return data
+                return to_job_list(
+                    json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
+                )
             except (KeyError, IndexError, ValueError):
                 last_error = f"{model}: bad answer format"
                 print("Gemini problem:", last_error)
@@ -192,8 +221,13 @@ def call_gemini(text):
 URL_RE = re.compile(
     r"https?://[^\s)>\]]+|www\.[^\s)>\]]+|\b(?:t\.me|telegram\.me)/[^\s)>\]]+", re.I
 )
-NAMES_RE = re.compile("|".join(re.escape(n) for n in BLOCKED_NAMES), re.I)
+NAMES_RE = re.compile(
+    "|".join(re.escape(n) for n in sorted(BLOCKED_NAMES, key=len, reverse=True)), re.I
+)
 EMAIL_RE = re.compile(r"^[\w.+-]+@[\w-]+(\.[\w-]+)+$")
+_DOMAINS = "|".join(re.escape(d) for d in sorted(BLOCKED_DOMAINS, key=len, reverse=True))
+BLOCKED_EMAIL_RE = re.compile(r"[\w.+-]+@(?:[\w-]+\.)*(?:" + _DOMAINS + r")\b", re.I)
+BARE_DOMAIN_RE = re.compile(r"(?<![\w.-])(?:www\.)?(?:" + _DOMAINS + r")\b(?:/[^\s)>\]]*)?", re.I)
 
 
 def domain_of(value):
@@ -214,6 +248,8 @@ def clean_text(value):
     if not value:
         return None
     text = URL_RE.sub(lambda m: "" if is_blocked(m.group(0)) else m.group(0), str(value))
+    text = BLOCKED_EMAIL_RE.sub("", text)
+    text = BARE_DOMAIN_RE.sub("", text)
     text = re.sub(r"(?<!\w)#\w+", "", text)
     text = re.sub(r"(?<![\w.])@\w{3,}", "", text)
     text = NAMES_RE.sub("", text)
@@ -299,7 +335,7 @@ def validate(job):
 
 def make_hash(job):
     parts = []
-    for key in ("title", "company", "deadline"):
+    for key in ("title", "company", "location", "deadline"):
         parts.append(re.sub(r"\W+", " ", str(job.get(key) or "").lower()).strip())
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:32]
 
@@ -469,35 +505,42 @@ def post_pending():
 
 # ---------- Main ----------
 def process_text(text):
-    """Text -> (clean job or None, reject reason or None, ai_failed flag)."""
-    raw = call_gemini(text)
+    """Text -> ([(clean job, reject reason), ...], ai_failed). One post can hold many jobs."""
+    raw_list = call_gemini(text)
     time.sleep(4)  # be gentle with free-tier limits
-    if raw is None:
-        return None, None, True
-    job = clean_job(raw)
-    return job, validate(job), False
+    if raw_list is None:
+        return [], True
+    results = []
+    for raw in raw_list:
+        job = clean_job(raw)
+        results.append((job, validate(job)))
+    return results, False
 
 
 def run_test():
     print(f"TEST mode: no Supabase. Cards go to the test channel. Site link: {SITE_URL}/jobs")
     seen_hashes = set()
     for item in SAMPLE_JOBS:
-        job, reason, failed = process_text(item["text"])
+        results, failed = process_text(item["text"])
         if failed:
             print("AI failed for", item["source_url"])
             continue
-        if reason:
-            print(f"Rejected ({reason}):", item["source_url"])
-            continue
-        job_hash = make_hash(job)
-        if job_hash in seen_hashes:
-            print("Duplicate:", job["title"])
-            continue
-        seen_hashes.add(job_hash)
-        job["title"] = f"{job['title']} (TEST)"
-        print("OK, sending card:", job["title"], "| apply:", job["official_apply_email"] or job["official_apply_link"])
-        send_job(job, f"{SITE_URL}/jobs")
-        time.sleep(3)
+        if not results:
+            print("Rejected (no job found):", item["source_url"])
+        for job, reason in results:
+            if reason:
+                print(f"Rejected ({reason}):", item["source_url"], "|", job and job.get("title"))
+                continue
+            job_hash = make_hash(job)
+            if job_hash in seen_hashes:
+                print("Duplicate:", job["title"])
+                continue
+            seen_hashes.add(job_hash)
+            job["title"] = f"{job['title']} (TEST)"
+            print("OK, sending card:", job["title"], "| apply:",
+                  job["official_apply_email"] or job["official_apply_link"] or "instructions")
+            send_job(job, f"{SITE_URL}/jobs")
+            time.sleep(3)
 
 
 def run_live():
@@ -505,14 +548,18 @@ def run_live():
     print(f"Texts to process: {len(raw_jobs)}")
     stats = {"saved": 0, "duplicate": 0, "rejected": 0, "ai_failed": 0}
     for item in raw_jobs[:MAX_AI_CALLS_PER_RUN]:
-        job, reason, failed = process_text(item["text"])
+        results, failed = process_text(item["text"])
         if failed:
             stats["ai_failed"] += 1
             continue  # not marked as seen, so it is tried again next run
-        if reason:
-            print(f"Rejected ({reason}):", item["source_url"])
+        if not results:
+            print("Rejected (no job found):", item["source_url"])
             stats["rejected"] += 1
-        else:
+        for job, reason in results:
+            if reason:
+                print(f"Rejected ({reason}):", item["source_url"], "|", job and job.get("title"))
+                stats["rejected"] += 1
+                continue
             job_hash = make_hash(job)
             if job_exists(job_hash):
                 print("Duplicate:", job["title"])
