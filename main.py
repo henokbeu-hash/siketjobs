@@ -46,6 +46,11 @@ MODELS = [
 MAX_POSTS_PER_RUN = 10
 MAX_AI_CALLS_PER_RUN = 15  # protects the free AI limit; the rest waits for the next run
 MAX_JOBS_PER_POST = 15  # one announcement (for example a bank) can list many positions
+MAX_TEXT_CHARS = 16000  # long posts keep their START and their END (apply details are at the end)
+
+# Application portals that real employers use. These links are ALLOWED and saved as the
+# official apply link, even if a similar site would be blocked.
+ALLOWED_PORTALS = ["ethiotalent.com"]
 
 CATEGORIES = [
     "Banking & Finance", "Information Technology", "Engineering", "Healthcare",
@@ -92,24 +97,33 @@ full_description: 2 to 4 sentences about the role and the employer, in your own 
 responsibilities: main duties, one per line, each line starting with "- ", or null
 requirements: qualifications and experience of THIS position, one per line, each line
   starting with "- ", or null
-how_to_apply: the employer's own application instructions in 1 to 3 sentences, or null.
-  For several positions, give the instructions and the address that apply to THIS position.
-official_apply_link: the EMPLOYER's own application web address, or null
+how_to_apply: the employer's COMPLETE application method, or null if the text gives none.
+  Keep EVERY real detail exactly as written, in a neat list with one item per line:
+  full physical address (city, sub-city, building, floor, room, lift or door number),
+  P.O. Box, phone numbers, email, application link, required documents and number of
+  copies, dates and times. Never shorten it. Never replace real details with generic
+  phrases such as "follow the standard procedure" or "submit your application before the
+  deadline". For several positions, give the details that apply to THIS position.
+official_apply_link: the EMPLOYER's own application web address (keep the full link
+  exactly, including its path), or null
 official_apply_email: the EMPLOYER's own application email address, or null
 
 Writing rules:
 - Rewrite everything in your own clear, professional, friendly English. Never copy
   sentences from the text. Translate Amharic to English; keep names of people,
-  companies and places as they are.
+  companies and places as they are. The one exception is how_to_apply: keep its real
+  details exactly.
 - Do not invent anything. Use null when the text does not say it.
 - Remove hashtags, emojis, @usernames, Telegram channel names, "join us" lines, ads,
   and any mention of job boards or other websites that only republish vacancies
   (also ignore "related jobs" lists and partner banners).
-- official_apply_link and official_apply_email must belong to the employer itself.
-  If the only link in the text is a job board, a Telegram link or a social page,
-  use null for the link.
-- If the employer asks people to apply in person or by post, explain that in
-  how_to_apply (office address, floor, dates) exactly as the text says.
+- official_apply_link and official_apply_email must belong to the employer itself or
+  to the portal where the employer takes applications. Links on ethiotalent.com
+  (for example https://ethiotalent.com/job/jobdetails/...) ARE official application
+  links: keep them. If the only link in the text is a job board that just republishes
+  vacancies, a Telegram link or a social page, use null for the link.
+- If the employer asks people to apply in person or by post, put the full address and
+  details in how_to_apply exactly as the text says.
 
 TEXT:
 """.replace("__CATEGORIES__", ", ".join(CATEGORIES)).replace("__JOB_TYPES__", ", ".join(JOB_TYPES))
@@ -152,6 +166,16 @@ SAMPLE_JOBS = [
                 "copies at Test Insurance S.C., HR Department, 3rd Floor, Bole, Addis Ababa. "
                 "RELATED JOBS: Other Bank vacancy. See more on ethiojobshub.com",
     },
+    {  # real apply details + ethiotalent portal link -> both must be kept
+        "source_name": "sample",
+        "source_url": "https://example.com/7",
+        "text": "AMG Holdings is hiring a Finance Manager in Addis Ababa. BA in Accounting, 8 years "
+                "experience. Deadline: 25 December 2027. How to apply: submit your CV and "
+                "non-returnable copies of credentials either online at "
+                "https://ethiotalent.com/job/jobdetails/12345 or in person at AMG Holdings HR "
+                "Office, Bole Road, Dembel City Center, 4th Floor, Room 405, P.O. Box 1234. "
+                "Email: hr@amgholdings.example",
+    },
     {  # only a job-board link, no official way to apply -> rejected
         "source_name": "sample",
         "source_url": "https://example.com/5",
@@ -170,6 +194,12 @@ def collect_real():
 
 
 # ---------- AI ----------
+def trim_text(text):
+    if len(text) <= MAX_TEXT_CHARS:
+        return text
+    return text[:10000] + "\n[...]\n" + text[-(MAX_TEXT_CHARS - 10000):]
+
+
 def to_job_list(data):
     """Accept {"jobs": [...]}, a list, or one object, and always return a list of dicts."""
     if isinstance(data, dict) and isinstance(data.get("jobs"), list):
@@ -186,7 +216,7 @@ def call_gemini(text):
     for model in MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         body = {
-            "contents": [{"parts": [{"text": PROMPT + text[:6000]}]}],
+            "contents": [{"parts": [{"text": PROMPT + trim_text(text)}]}],
             "generationConfig": {"responseMimeType": "application/json"},
         }
         try:
@@ -238,7 +268,39 @@ def domain_of(value):
     return host[4:] if host.startswith("www.") else host
 
 
+def is_allowed_portal(value):
+    domain = domain_of(value)
+    return any(domain == a or domain.endswith("." + a) for a in ALLOWED_PORTALS)
+
+
+def portal_links(text):
+    """Links to allowed application portals found in the original text."""
+    links = []
+    for match in re.finditer(r"https?://[^\s)>\]\"']+", text):
+        url = match.group(0).rstrip(".,;")
+        if is_allowed_portal(url) and url not in links:
+            links.append(url)
+    return links
+
+
+# Phrases that say nothing. A how_to_apply made only of these is thrown away.
+CONCRETE_WORDS = (
+    "floor", "building", "street", "road", "avenue", "tower", "room", "kebele", "woreda",
+    "sub-city", "subcity", "p.o", "po box", "office", "branch", "hr ", "human resource",
+    "talent", "in person", "hand deliver", "bring", "submit to", "send to",
+)
+
+
+def is_generic_instruction(text):
+    low = text.lower()
+    if "@" in low or "http" in low or "www." in low or re.search(r"\d", low):
+        return False
+    return not any(word in low for word in CONCRETE_WORDS)
+
+
 def is_blocked(value):
+    if is_allowed_portal(value):
+        return False
     domain = domain_of(value)
     return any(domain == b or domain.endswith("." + b) for b in BLOCKED_DOMAINS)
 
@@ -299,10 +361,12 @@ def clean_job(raw):
     job["deadline"] = str(raw["deadline"])[:10] if raw.get("deadline") else None
     for key, limit in (
         ("summary", 300), ("full_description", 2500), ("responsibilities", 2500),
-        ("requirements", 2500), ("how_to_apply", 800),
+        ("requirements", 2500), ("how_to_apply", 2500),
     ):
         text = clean_text(as_text(raw.get(key)))
         job[key] = text[:limit] if text else None
+    if job["how_to_apply"] and is_generic_instruction(job["how_to_apply"]):
+        job["how_to_apply"] = None  # generic filler is worse than nothing
     job["category"] = raw.get("category") if raw.get("category") in CATEGORIES else "Other"
     job["job_type"] = raw.get("job_type") if raw.get("job_type") in JOB_TYPES else None
     job["official_apply_link"] = clean_link(raw.get("official_apply_link"))
@@ -510,9 +574,12 @@ def process_text(text):
     time.sleep(4)  # be gentle with free-tier limits
     if raw_list is None:
         return [], True
+    links = portal_links(text)
     results = []
     for raw in raw_list:
         job = clean_job(raw)
+        if job and not job["official_apply_link"] and len(links) == 1:
+            job["official_apply_link"] = links[0]
         results.append((job, validate(job)))
     return results, False
 
