@@ -42,9 +42,23 @@ def fetch(url, quiet=False):
     return r.text
 
 
+def add_link_urls(node):
+    """get_text() drops the address of a link ("Apply here"). Put it back in the text."""
+    for a in node.find_all("a", href=True):
+        href = a["href"].strip()
+        if href.lower().startswith("mailto:"):
+            href = href[7:].split("?")[0]
+        elif not href.lower().startswith("http"):
+            continue
+        label = a.get_text(" ", strip=True)
+        if href and href not in label:
+            a.replace_with(f"{label} [{href}] ")
+
+
 def page_to_text(html_text):
     """Return clean text of a job page. Uses JSON-LD JobPosting data when present."""
     soup = BeautifulSoup(html_text, "html.parser")
+    job_data = None
     for tag in soup.find_all("script", type="application/ld+json"):
         try:
             data = json.loads(tag.string or "")
@@ -52,10 +66,13 @@ def page_to_text(html_text):
             continue
         for item in data if isinstance(data, list) else [data]:
             if isinstance(item, dict) and item.get("@type") == "JobPosting":
-                return json.dumps(item, ensure_ascii=False)
+                job_data = json.dumps(item, ensure_ascii=False)
     for tag in soup(["script", "style", "nav", "footer", "header", "noscript"]):
         tag.decompose()
-    return re.sub(r"\n\s*\n+", "\n", soup.get_text("\n")).strip()
+    add_link_urls(soup)
+    body = re.sub(r"\n\s*\n+", "\n", soup.get_text("\n")).strip()
+    # keep BOTH: the structured data and the page text (apply details are often only in the text)
+    return f"JOB DATA (JSON): {job_data}\n\nPAGE TEXT:\n{body}" if job_data else body
 
 
 # ---------- Palm Jobs (Next.js site, job links are in the HTML) ----------
@@ -114,6 +131,7 @@ def html_to_plain(html_text):
     soup = BeautifulSoup(html_text, "html.parser")
     for tag in soup(["script", "style", "nav", "aside", "form", "noscript"]):
         tag.decompose()
+    add_link_urls(soup)
     return re.sub(r"\n\s*\n+", "\n", soup.get_text("\n")).strip()
 
 
@@ -143,6 +161,7 @@ def ejh_article_text(html_text):
         return None
     for tag in body(["script", "style", "nav", "aside", "form", "noscript"]):
         tag.decompose()
+    add_link_urls(body)
     text = cut_markers(re.sub(r"\n\s*\n+", "\n", body.get_text("\n")))
     heading = soup.find("h1")
     return f"{heading.get_text(' ', strip=True) if heading else ''}\n{text}".strip()
@@ -205,12 +224,10 @@ def collect_telegram(channel, skip):
         url = f"https://t.me/{post}"
         if skip(url):
             continue
+        add_link_urls(body)
         text = body.get_text("\n").strip()
         if len(text) < 80:  # too short to be a vacancy
             continue
-        links = [a["href"] for a in body.find_all("a", href=True) if a["href"].startswith("http")]
-        if links:
-            text += "\nLinks: " + " ".join(links[:5])
         items.append({"source_url": url, "source_name": f"telegram:{channel}", "text": text})
     items = items[::-1][:MAX_PER_SOURCE]  # newest first
     print(f"telegram {channel}: {len(items)} new")
