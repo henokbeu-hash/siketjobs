@@ -1,21 +1,21 @@
 name: Collect and post jobs
 
 # Runs by itself 5 times a day (cron uses UTC; Ethiopia is UTC+3):
-#   03:00, 06:00, 09:00, 12:00, 15:00 UTC = 06:00, 09:00, 12:00, 15:00, 18:00 Ethiopia time.
-# You can still start it by hand with "Run workflow" and choose test / probe / live.
+#   03:17, 06:17, 09:17, 12:17, 15:17 UTC = 06:17, 09:17, 12:17, 15:17, 18:17 Ethiopia time.
+# Using minute :17 avoids GitHub's :00 top-of-the-hour queue delays.
 on:
   schedule:
-    - cron: "0 3,6,9,12,15 * * *"
+    - cron: "17 3,6,9,12,15 * * *"
   workflow_dispatch:
     inputs:
       mode:
         description: "test = sample texts to the test channel, probe = only look at sources, live = collect and post"
         type: choice
-        default: test
+        default: live
         options:
+          - live
           - test
           - probe
-          - live
 
 concurrency:
   group: jobs-bot
