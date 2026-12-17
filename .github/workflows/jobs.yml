@@ -1,21 +1,21 @@
 name: Collect and post jobs
 
 # Runs by itself 5 times a day (cron uses UTC; Ethiopia is UTC+3):
-#   03:17, 06:17, 09:17, 12:17, 15:17 UTC = 06:17, 09:17, 12:17, 15:17, 18:17 Ethiopia time.
-# Using minute :17 avoids GitHub's :00 top-of-the-hour queue delays.
+#   03:00, 06:00, 09:00, 12:00, 15:00 UTC = 06:00, 09:00, 12:00, 15:00, 18:00 Ethiopia time.
+# You can still start it by hand with "Run workflow" and choose test / probe / live.
 on:
   schedule:
-    - cron: "17 3,6,9,12,15 * * *"
+    - cron: "0 3,6,9,12,15 * * *"
   workflow_dispatch:
     inputs:
       mode:
         description: "test = sample texts to the test channel, probe = only look at sources, live = collect and post"
         type: choice
-        default: live
+        default: test
         options:
-          - live
           - test
           - probe
+          - live
 
 concurrency:
   group: jobs-bot
@@ -44,6 +44,10 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+          FACEBOOK_PAGE_ID: ${{ secrets.FACEBOOK_PAGE_ID }}
+          FACEBOOK_PAGE_ACCESS_TOKEN: ${{ secrets.FACEBOOK_PAGE_ACCESS_TOKEN }}
+          FACEBOOK_API_VERSION: ${{ vars.FACEBOOK_API_VERSION || 'v25.0' }}
+          TELEGRAM_HANDLE: ${{ vars.TELEGRAM_HANDLE || '@siketjobs' }}
           SITE_URL: ${{ vars.SITE_URL || 'https://siketjobs.et' }}
           AUTO_PUBLISH: ${{ vars.AUTO_PUBLISH || 'false' }}
           ENABLED_SOURCES: ${{ vars.ENABLED_SOURCES || 'ethiojobshub,palmjobs,ethio_job_vacancy1,geezjobs_ethiopia' }}
