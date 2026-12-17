@@ -8,7 +8,8 @@ website only, and aggregator links never leave this script.
 MODE=test   sample texts, NO Supabase. Cards go to the test channel (use only while
             the channel is private).
 MODE=probe  only look at the sources.
-MODE=live   collect, save and post.
+MODE=live   collect, save and post to Telegram (and to the Facebook Page when the
+            Facebook secrets are set). Test and probe runs NEVER touch Facebook.
 """
 import datetime as dt
 import hashlib
@@ -34,6 +35,14 @@ ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "")  # optional: your own chat f
 SITE_URL = (os.environ.get("SITE_URL") or "https://siketjobs.et").rstrip("/")
 AUTO_PUBLISH = os.environ.get("AUTO_PUBLISH", "false").lower() == "true"
 MODE = os.environ.get("MODE", "test")
+
+# Facebook Page (optional). Only used in live mode, and only when both secrets are set.
+FB_PAGE_ID = os.environ.get("FACEBOOK_PAGE_ID", "").strip()
+FB_TOKEN = os.environ.get("FACEBOOK_PAGE_ACCESS_TOKEN", "").strip()
+FB_API_VERSION = os.environ.get("FACEBOOK_API_VERSION", "").strip() or "v25.0"
+FB_MAX_AGE_DAYS = int(os.environ.get("FACEBOOK_MAX_AGE_DAYS", "3") or 3)  # never post old jobs
+FB_ENABLED = bool(FB_PAGE_ID and FB_TOKEN) and MODE == "live"
+_fb_alerted = False
 
 MODELS = [
     m.strip()
@@ -449,12 +458,13 @@ def save_job(job, job_hash, source_url, source_name):
     r.raise_for_status()
 
 
-def mark_posted(job_id):
+def mark_flags(job_id, **flags):
+    """Set posted_to_telegram and/or posted_to_facebook (each one is tracked on its own)."""
     r = requests.patch(
         f"{SB_URL}/rest/v1/jobs",
         headers=SB_HEADERS,
         params={"id": f"eq.{job_id}"},
-        json={"posted_to_telegram": True},
+        json=flags,
         timeout=30,
     )
     r.raise_for_status()
@@ -521,14 +531,15 @@ def telegram_ok(r):
     return r.ok
 
 
-def send_job(job, link, chat_id=None):
-    """Branded image card + short caption with ONE link to our website."""
+def send_job(job, link, chat_id=None, png=None, style=0):
+    """Branded image card + short caption with ONE link to our website (Telegram)."""
     caption = build_caption(job, link)
-    try:
-        png = card.build_card(job, SITE_URL)
-    except Exception as e:  # never lose a job because of a picture problem
-        print("Card failed, sending text only:", type(e).__name__, e)
-        return send_telegram(caption, chat_id)
+    if png is None:
+        try:
+            png = card.build_card(job, SITE_URL, style)
+        except Exception as e:  # never lose a job because of a picture problem
+            print("Card failed, sending text only:", type(e).__name__, e)
+            return send_telegram(caption, chat_id)
     try:
         r = requests.post(
             f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto",
@@ -542,27 +553,122 @@ def send_job(job, link, chat_id=None):
     return telegram_ok(r)
 
 
+# ---------- Facebook Page ----------
+def build_fb_message(job, link):
+    lines = [job["title"], f"🏢 {job['company']}"]
+    if job.get("location"):
+        lines.append(f"📍 {job['location']}")
+    lines.append(f"⏰ Deadline: {card.pretty_date(job.get('deadline'))}")
+    lines += ["", f"👉 Read full details & apply: {link}"]
+    return "\n".join(lines)
+
+
+def post_facebook(job, link, png):
+    """Post the same card to the Page. A Facebook problem never stops Telegram."""
+    global _fb_alerted
+    message = build_fb_message(job, link)
+    base = f"https://graph.facebook.com/{FB_API_VERSION}/{FB_PAGE_ID}"
+    try:
+        if png:
+            r = requests.post(
+                f"{base}/photos",
+                data={"message": message, "access_token": FB_TOKEN, "published": "true"},
+                files={"source": ("job.png", png, "image/png")},
+                timeout=60,
+            )
+        else:  # the card could not be made: post the text with the link
+            r = requests.post(
+                f"{base}/feed",
+                data={"message": message, "link": link, "access_token": FB_TOKEN},
+                timeout=30,
+            )
+    except requests.RequestException as e:
+        print("Facebook network error:", type(e).__name__)
+        return False
+    if r.ok:
+        return True
+    try:
+        error = r.json().get("error", {})
+    except ValueError:
+        error = {}
+    print("Facebook error:", r.status_code, error.get("code"), str(error.get("message", ""))[:200])
+    if error.get("code") in (190, 102, 200, 10, 368) and ADMIN_CHAT_ID and not _fb_alerted:
+        _fb_alerted = True  # one alert per run is enough
+        send_telegram(
+            f"Facebook posting problem (code {error.get('code')}): "
+            f"{str(error.get('message', ''))[:150]}. Check FACEBOOK_PAGE_ACCESS_TOKEN.",
+            chat_id=ADMIN_CHAT_ID,
+        )
+    return False
+
+
+def is_expired(job):
+    try:
+        return bool(job.get("deadline")) and dt.date.fromisoformat(str(job["deadline"])[:10]) < dt.date.today()
+    except ValueError:
+        return False
+
+
+def too_old_for_facebook(job):
+    published = job.get("published_at")
+    if not published:
+        return False
+    try:
+        when = dt.datetime.fromisoformat(str(published).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return (dt.datetime.now(dt.timezone.utc) - when).days >= FB_MAX_AGE_DAYS
+
+
 def post_pending():
-    """Post saved jobs that are published on the website but not yet on Telegram."""
-    r = requests.get(
-        f"{SB_URL}/rest/v1/jobs",
-        headers=SB_HEADERS,
-        params={
-            "select": "id,slug,title,company,location,deadline,category",
-            "posted_to_telegram": "eq.false",
-            "is_published": "eq.true",
-            "slug": "not.is.null",
-            "order": "created_at.asc",
-            "limit": str(MAX_POSTS_PER_RUN),
-        },
-        timeout=30,
-    )
+    """Post published jobs that are not yet on Telegram and/or Facebook. Each one is tracked
+    separately, so a Facebook error never blocks Telegram (and the other way round)."""
+    fields = ("id,slug,title,company,location,deadline,category,job_type,"
+              "official_apply_link,official_apply_email,published_at,posted_to_telegram")
+    params = {
+        "select": fields + (",posted_to_facebook" if FB_ENABLED else ""),
+        "is_published": "eq.true",
+        "slug": "not.is.null",
+        "order": "created_at.asc",
+        "limit": str(MAX_POSTS_PER_RUN),
+    }
+    if FB_ENABLED:
+        params["or"] = "(posted_to_telegram.eq.false,posted_to_facebook.eq.false)"
+    else:
+        params["posted_to_telegram"] = "eq.false"
+    r = requests.get(f"{SB_URL}/rest/v1/jobs", headers=SB_HEADERS, params=params, timeout=30)
     r.raise_for_status()
-    posted = 0
+
+    posted = {"telegram": 0, "facebook": 0}
     for j in r.json():
-        if send_job(j, f"{SITE_URL}/jobs/{j['slug']}"):
-            mark_posted(j["id"])
-            posted += 1
+        link = f"{SITE_URL}/jobs/{j['slug']}"
+        if is_expired(j):  # the deadline passed while it waited: do not post it anywhere
+            flags = {"posted_to_telegram": True}
+            if FB_ENABLED:
+                flags["posted_to_facebook"] = True
+            mark_flags(j["id"], **flags)
+            print("Skipped (deadline passed):", j["title"])
+            continue
+
+        needs_telegram = not j.get("posted_to_telegram")
+        needs_facebook = FB_ENABLED and not j.get("posted_to_facebook")
+        png = None
+        if needs_telegram or needs_facebook:
+            try:  # one card, used for both Telegram and Facebook
+                png = card.build_card(j, SITE_URL, j["id"])
+            except Exception as e:
+                print("Card failed:", type(e).__name__, e)
+
+        if needs_telegram and send_job(j, link, png=png):
+            mark_flags(j["id"], posted_to_telegram=True)
+            posted["telegram"] += 1
+        if needs_facebook:
+            if too_old_for_facebook(j):
+                mark_flags(j["id"], posted_to_facebook=True)
+                print(f"Facebook: skipped (older than {FB_MAX_AGE_DAYS} days):", j["title"])
+            elif post_facebook(j, link, png):
+                mark_flags(j["id"], posted_to_facebook=True)
+                posted["facebook"] += 1
         time.sleep(3)
     return posted
 
@@ -585,8 +691,8 @@ def process_text(text):
 
 
 def run_test():
-    print(f"TEST mode: no Supabase. Cards go to the test channel. Site link: {SITE_URL}/jobs")
-    seen_hashes = set()
+    print(f"TEST mode: no Supabase, no Facebook. Cards go to the test channel. Link: {SITE_URL}/jobs")
+    seen_hashes, ok_jobs = set(), []
     for item in SAMPLE_JOBS:
         results, failed = process_text(item["text"])
         if failed:
@@ -603,10 +709,15 @@ def run_test():
                 print("Duplicate:", job["title"])
                 continue
             seen_hashes.add(job_hash)
-            job["title"] = f"{job['title']} (TEST)"
-            print("OK, sending card:", job["title"], "| apply:",
+            ok_jobs.append(job)
+    # the first job is sent in EVERY design, the others in one design each
+    for n, job in enumerate(ok_jobs):
+        styles = range(card.style_count()) if n == 0 else [n]
+        for style in styles:
+            test_job = dict(job, title=f"{job['title']} (TEST)")
+            print(f"OK, sending card (design {style}):", test_job["title"], "| apply:",
                   job["official_apply_email"] or job["official_apply_link"] or "instructions")
-            send_job(job, f"{SITE_URL}/jobs")
+            send_job(test_job, f"{SITE_URL}/jobs", style=style)
             time.sleep(3)
 
 
@@ -636,7 +747,8 @@ def run_live():
                 stats["saved"] += 1
         mark_seen(item["source_url"])
     posted = post_pending()
-    print("Done.", stats, "posted:", posted, "| auto-publish:", AUTO_PUBLISH)
+    print("Done.", stats, "posted:", posted, "| auto-publish:", AUTO_PUBLISH,
+          "| facebook:", "on" if FB_ENABLED else "off")
 
 
 def main():
