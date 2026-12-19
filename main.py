@@ -43,6 +43,8 @@ FB_API_VERSION = os.environ.get("FACEBOOK_API_VERSION", "").strip() or "v25.0"
 FB_MAX_AGE_DAYS = int(os.environ.get("FACEBOOK_MAX_AGE_DAYS", "3") or 3)  # never post old jobs
 FB_ENABLED = bool(FB_PAGE_ID and FB_TOKEN) and MODE == "live"
 _fb_alerted = False
+_fb_stop = False  # set when Facebook refuses the token: no more Facebook tries in this run
+FB_MAX_POSTS_PER_RUN = int(os.environ.get("FACEBOOK_MAX_POSTS_PER_RUN", "4") or 4)  # avoid spam blocks
 
 MODELS = [
     m.strip()
@@ -74,12 +76,14 @@ BLOCKED_DOMAINS = [
     "t.me", "telegram.me", "telegram.org", "facebook.com", "fb.com", "instagram.com",
     "bit.ly", "tinyurl.com", "wa.me", "whatsapp.com",
     "ethiojobshub.com", "etcareers.com",
+    "harmeejobs.com",
 ]
 # Names of other job boards are removed from any text.
 BLOCKED_NAMES = [
     "ethiojobs", "palm jobs", "palmjobs", "geez jobs", "geezjobs",
     "ethiopian reporter jobs", "ethiopianreporterjobs", "hahu jobs", "hahujobs",
     "ethiojobshub", "ethio jobs hub", "etcareers", "et careers",
+    "harmee jobs", "harmeejobs",
 ]
 SCAM_WORDS = [
     "registration fee", "processing fee", "pay a fee", "send money",
@@ -565,7 +569,7 @@ def build_fb_message(job, link):
 
 def post_facebook(job, link, png):
     """Post the same card to the Page. A Facebook problem never stops Telegram."""
-    global _fb_alerted
+    global _fb_alerted, _fb_stop
     message = build_fb_message(job, link)
     base = f"https://graph.facebook.com/{FB_API_VERSION}/{FB_PAGE_ID}"
     try:
@@ -592,6 +596,8 @@ def post_facebook(job, link, png):
     except ValueError:
         error = {}
     print("Facebook error:", r.status_code, error.get("code"), str(error.get("message", ""))[:200])
+    if error.get("code") in (190, 102, 200, 10, 368, 4, 32, 341):
+        _fb_stop = True  # do not hammer Facebook with the other jobs
     if error.get("code") in (190, 102, 200, 10, 368) and ADMIN_CHAT_ID and not _fb_alerted:
         _fb_alerted = True  # one alert per run is enough
         send_telegram(
@@ -620,27 +626,57 @@ def too_old_for_facebook(job):
     return (dt.datetime.now(dt.timezone.utc) - when).days >= FB_MAX_AGE_DAYS
 
 
+PENDING_FIELDS = ("id,slug,title,company,location,deadline,category,job_type,"
+                  "official_apply_link,official_apply_email,published_at,posted_to_telegram")
+
+
+def fetch_pending(flag_column, limit):
+    """Published jobs whose flag is still false. Telegram and Facebook are asked for
+    SEPARATELY, so jobs stuck on one network can never fill the list and block the other."""
+    params = {
+        "select": PENDING_FIELDS + (",posted_to_facebook" if FB_ENABLED else ""),
+        "is_published": "eq.true",
+        "slug": "not.is.null",
+        flag_column: "eq.false",
+        "order": "created_at.asc",
+        "limit": str(limit),
+    }
+    r = requests.get(f"{SB_URL}/rest/v1/jobs", headers=SB_HEADERS, params=params, timeout=30)
+    r.raise_for_status()
+    return r.json()
+
+
+def retire_old_facebook_jobs():
+    """Jobs older than FB_MAX_AGE_DAYS are never posted to Facebook: close them in ONE call."""
+    cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=FB_MAX_AGE_DAYS)).isoformat()
+    r = requests.patch(
+        f"{SB_URL}/rest/v1/jobs",
+        headers=SB_HEADERS,
+        params={"is_published": "eq.true", "posted_to_facebook": "eq.false",
+                "published_at": f"lt.{cutoff}"},
+        json={"posted_to_facebook": True},
+        timeout=30,
+    )
+    if not r.ok:
+        print("Could not close old Facebook jobs:", r.status_code, r.text[:150])
+
+
 def post_pending():
     """Post published jobs that are not yet on Telegram and/or Facebook. Each one is tracked
     separately, so a Facebook error never blocks Telegram (and the other way round)."""
-    fields = ("id,slug,title,company,location,deadline,category,job_type,"
-              "official_apply_link,official_apply_email,published_at,posted_to_telegram")
-    params = {
-        "select": fields + (",posted_to_facebook" if FB_ENABLED else ""),
-        "is_published": "eq.true",
-        "slug": "not.is.null",
-        "order": "created_at.asc",
-        "limit": str(MAX_POSTS_PER_RUN),
-    }
     if FB_ENABLED:
-        params["or"] = "(posted_to_telegram.eq.false,posted_to_facebook.eq.false)"
-    else:
-        params["posted_to_telegram"] = "eq.false"
-    r = requests.get(f"{SB_URL}/rest/v1/jobs", headers=SB_HEADERS, params=params, timeout=30)
-    r.raise_for_status()
+        retire_old_facebook_jobs()
+
+    pending = {}
+    for j in fetch_pending("posted_to_telegram", MAX_POSTS_PER_RUN):
+        pending[j["id"]] = j
+    if FB_ENABLED:
+        for j in fetch_pending("posted_to_facebook", FB_MAX_POSTS_PER_RUN):
+            pending.setdefault(j["id"], j)
+    print(f"Pending: {len(pending)} job(s) to post")
 
     posted = {"telegram": 0, "facebook": 0}
-    for j in r.json():
+    for j in pending.values():
         link = f"{SITE_URL}/jobs/{j['slug']}"
         if is_expired(j):  # the deadline passed while it waited: do not post it anywhere
             flags = {"posted_to_telegram": True}
@@ -651,25 +687,30 @@ def post_pending():
             continue
 
         needs_telegram = not j.get("posted_to_telegram")
-        needs_facebook = FB_ENABLED and not j.get("posted_to_facebook")
-        png = None
-        if needs_telegram or needs_facebook:
-            try:  # one card, used for both Telegram and Facebook
-                png = card.build_card(j, SITE_URL, j["id"])
-            except Exception as e:
-                print("Card failed:", type(e).__name__, e)
+        needs_facebook = (FB_ENABLED and not j.get("posted_to_facebook") and not _fb_stop
+                          and posted["facebook"] < FB_MAX_POSTS_PER_RUN)
+        if not (needs_telegram or needs_facebook):
+            continue
 
-        if needs_telegram and send_job(j, link, png=png):
-            mark_flags(j["id"], posted_to_telegram=True)
-            posted["telegram"] += 1
+        png = None
+        try:  # one card, used for both Telegram and Facebook
+            png = card.build_card(j, SITE_URL, j["id"])
+        except Exception as e:
+            print("Card failed:", type(e).__name__, e)
+
+        if needs_telegram:
+            if send_job(j, link, png=png):
+                mark_flags(j["id"], posted_to_telegram=True)
+                posted["telegram"] += 1
+            else:
+                print("Telegram: not posted:", j["title"])
         if needs_facebook:
-            if too_old_for_facebook(j):
-                mark_flags(j["id"], posted_to_facebook=True)
-                print(f"Facebook: skipped (older than {FB_MAX_AGE_DAYS} days):", j["title"])
-            elif post_facebook(j, link, png):
+            if post_facebook(j, link, png):
                 mark_flags(j["id"], posted_to_facebook=True)
                 posted["facebook"] += 1
         time.sleep(3)
+    if _fb_stop:
+        print("Facebook was refused (token or limit). Facebook stopped for this run; Telegram continued.")
     return posted
 
 
