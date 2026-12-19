@@ -1,11 +1,12 @@
 name: Collect and post jobs
 
-# Runs by itself 5 times a day (cron uses UTC; Ethiopia is UTC+3):
-#   03:00, 06:00, 09:00, 12:00, 15:00 UTC = 06:00, 09:00, 12:00, 15:00, 18:00 Ethiopia time.
+# Runs by itself 3 times a day in Ethiopian daytime (cron uses UTC; Ethiopia is UTC+3):
+#   05:07, 10:07, 15:07 UTC = 08:07, 13:07, 18:07 Ethiopia time.
+# The minute 07 is on purpose: GitHub drops runs at busy times like :00.
 # You can still start it by hand with "Run workflow" and choose test / probe / live.
 on:
   schedule:
-    - cron: "0 3,6,9,12,15 * * *"
+    - cron: "7 5,10,15 * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -50,4 +51,4 @@ jobs:
           TELEGRAM_HANDLE: ${{ vars.TELEGRAM_HANDLE || '@siketjobs' }}
           SITE_URL: ${{ vars.SITE_URL || 'https://siketjobs.et' }}
           AUTO_PUBLISH: ${{ vars.AUTO_PUBLISH || 'false' }}
-          ENABLED_SOURCES: ${{ vars.ENABLED_SOURCES || 'ethiojobshub,palmjobs,ethio_job_vacancy1,geezjobs_ethiopia' }}
+          ENABLED_SOURCES: ${{ vars.ENABLED_SOURCES || 'palmjobs,ethio_job_vacancy1,geezjobs_ethiopia' }}
