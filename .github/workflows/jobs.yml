@@ -51,4 +51,4 @@ jobs:
           TELEGRAM_HANDLE: ${{ vars.TELEGRAM_HANDLE || '@siketjobs' }}
           SITE_URL: ${{ vars.SITE_URL || 'https://siketjobs.et' }}
           AUTO_PUBLISH: ${{ vars.AUTO_PUBLISH || 'false' }}
-          ENABLED_SOURCES: ${{ vars.ENABLED_SOURCES || 'palmjobs,ethio_job_vacancy1,geezjobs_ethiopia' }}
+          ENABLED_SOURCES: ${{ vars.ENABLED_SOURCES || 'elelanajobs,hahu,reporterjobs,palmjobs,ethio_job_vacancy1,geezjobs_ethiopia' }}
