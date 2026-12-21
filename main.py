@@ -76,14 +76,14 @@ BLOCKED_DOMAINS = [
     "t.me", "telegram.me", "telegram.org", "facebook.com", "fb.com", "instagram.com",
     "bit.ly", "tinyurl.com", "wa.me", "whatsapp.com",
     "ethiojobshub.com", "etcareers.com",
-    "harmeejobs.com",
+    "harmeejobs.com", "elelanajobs.com", "hahujobs.io",
 ]
 # Names of other job boards are removed from any text.
 BLOCKED_NAMES = [
     "ethiojobs", "palm jobs", "palmjobs", "geez jobs", "geezjobs",
     "ethiopian reporter jobs", "ethiopianreporterjobs", "hahu jobs", "hahujobs",
     "ethiojobshub", "ethio jobs hub", "etcareers", "et careers",
-    "harmee jobs", "harmeejobs",
+    "harmee jobs", "harmeejobs", "elelanajobs", "elelana jobs", "ele lanajobs",
 ]
 SCAM_WORDS = [
     "registration fee", "processing fee", "pay a fee", "send money",
