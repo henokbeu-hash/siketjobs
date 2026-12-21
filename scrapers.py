@@ -3,6 +3,8 @@
 `skip(url)` is passed in by main.py. It returns True when a link was already
 processed, so we do not download it or send it to the AI again.
 """
+import datetime as dt
+import html as htmllib
 import json
 import os
 import re
@@ -19,10 +21,13 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; BEUJobsBot/1.0)"}
 PALM_BASE = "https://palmjobs.et"
 REPORTER_BASE = "https://www.ethiopianreporterjobs.com"
 EJH_BASE = "https://ethiojobshub.com"
+ELELANA_BASE = "https://elelanajobs.com"
+HAHU_BASE = "https://hahu.jobs"
+REPORTER_JOBS_BASE = "https://www.ethiopianreporterjobs.com"
 # Default sources. Change them without editing code: set the GitHub variable ENABLED_SOURCES,
-# for example  ethiojobshub,palmjobs  ("ethiojobshub" and "palmjobs" are websites, every
-# other name is a public Telegram channel).
-DEFAULT_SOURCES = "ethiojobshub,palmjobs,ethio_job_vacancy1,geezjobs_ethiopia"
+# for example  hahu,elelanajobs  (the names elelanajobs, hahu, reporterjobs, palmjobs and
+# ethiojobshub are websites, every other name is a public Telegram channel).
+DEFAULT_SOURCES = "elelanajobs,hahu,reporterjobs,palmjobs,ethio_job_vacancy1,geezjobs_ethiopia"
 MAX_PER_SOURCE = 15
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -42,6 +47,15 @@ def fetch(url, quiet=False):
     return r.text
 
 
+def fetch_raw(url, timeout=20):
+    """Like fetch() but returns the whole response (or None), so the caller can read the status."""
+    try:
+        return requests.get(url, headers=HEADERS, timeout=timeout)
+    except requests.RequestException as e:
+        print(f"  network error for {url}: {type(e).__name__}")
+        return None
+
+
 def add_link_urls(node):
     """get_text() drops the address of a link ("Apply here"). Put it back in the text."""
     for a in node.find_all("a", href=True):
@@ -55,7 +69,7 @@ def add_link_urls(node):
             a.replace_with(f"{label} [{href}] ")
 
 
-def page_to_text(html_text):
+def page_to_text(html_text, cut=()):
     """Return clean text of a job page. Uses JSON-LD JobPosting data when present."""
     soup = BeautifulSoup(html_text, "html.parser")
     job_data = None
@@ -71,17 +85,29 @@ def page_to_text(html_text):
         tag.decompose()
     add_link_urls(soup)
     body = re.sub(r"\n\s*\n+", "\n", soup.get_text("\n")).strip()
+    for marker in cut:  # drop "related jobs", login boxes, footers
+        position = body.find(marker)
+        if position > 200:
+            body = body[:position].strip()
     # keep BOTH: the structured data and the page text (apply details are often only in the text)
     return f"JOB DATA (JSON): {job_data}\n\nPAGE TEXT:\n{body}" if job_data else body
 
 
 # ---------- Palm Jobs (Next.js site, job links are in the HTML) ----------
 def collect_palmjobs(skip):
+    # One quick check. If the site refuses us (429/403), stop at once: more requests only make it worse.
+    first = fetch_raw(PALM_BASE + "/jobs", timeout=15)
+    if first is None or not first.ok:
+        code = "no answer" if first is None else f"HTTP {first.status_code}"
+        print(f"palmjobs: skipped this run ({code})")
+        return []
     ids = []
-    for path in ("/jobs", "/jobs/ethiopia", "/"):
-        page = fetch(PALM_BASE + path)
-        if not page:
-            continue
+    pages = [first.text]
+    for path in ("/jobs/ethiopia",):
+        extra = fetch(PALM_BASE + path, quiet=True)
+        if extra:
+            pages.append(extra)
+    for page in pages:
         for match in re.finditer(r"/jobs/(" + UUID + ")", page):
             if match.group(1) not in ids:
                 ids.append(match.group(1))
@@ -91,10 +117,13 @@ def collect_palmjobs(skip):
         url = f"{PALM_BASE}/jobs/{job_id}"
         if skip(url):
             continue
-        page = fetch(url)
-        if page:
-            items.append({"source_url": url, "source_name": "palmjobs.et", "text": page_to_text(page)})
-        time.sleep(1)
+        response = fetch_raw(url, timeout=20)
+        if response is None or response.status_code == 429:
+            print("palmjobs: the site says too many requests, stopping")
+            break
+        if response.ok:
+            items.append({"source_url": url, "source_name": "palmjobs.et", "text": page_to_text(response.text)})
+        time.sleep(3)
         if len(items) >= MAX_PER_SOURCE:
             break
     print(f"palmjobs: {len(items)} new")
@@ -209,6 +238,252 @@ def collect_ethiojobshub(skip):
     return items
 
 
+# ---------- helpers for the new job websites ----------
+PRIVATE_LINK = re.compile(r"\[https?://(?:192\.168|10\.|127\.|localhost)[^\]]*\]")
+BOARD_LINK = re.compile(r"\[https?://[^\]\s]*(?:hahu\.jobs|hahujobs|elelanajobs|ethiopianreporterjobs)[^\]\s]*\]", re.I)
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+PHONE = re.compile(r"(?<![\d-])(?:\+251|0)[\s-]?[1-9](?:[\s-]?\d){7,8}(?!\d)")
+
+
+def scrub_links(text):
+    """Remove links that point to the job board itself or to private addresses."""
+    return BOARD_LINK.sub("", PRIVATE_LINK.sub("", text))
+
+
+def uniq(values):
+    seen, out = set(), []
+    for value in values:
+        key = value.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(value)
+    return out
+
+
+# ---------- Elelanajobs.com (WordPress, job pages are /job/<slug>/) ----------
+ELELANA_JOB = re.compile(r"^https://elelanajobs\.com/job/[^/?#]+/?$")
+ELELANA_POST = re.compile(r"^https://elelanajobs\.com/\d{4}/\d{2}/\d{2}/[^/?#]+/?$")
+ELELANA_CUT = ("Post navigation", "Recent Jobs", "You may have missed")
+
+
+def elelana_text(page):
+    soup = BeautifulSoup(page, "html.parser")
+    for tag in soup(["script", "style", "nav", "aside", "form", "noscript", "footer"]):
+        tag.decompose()
+    add_link_urls(soup)
+    heading = soup.find("h1")
+    title = heading.get_text(" ", strip=True) if heading else ""
+    root = soup.select_one("div.job_listing, div.single_job_listing, article") or soup.find("main") or soup
+    text = re.sub(r"\n\s*\n+", "\n", root.get_text("\n")).strip()
+    for marker in ELELANA_CUT:
+        position = text.find(marker)
+        if position > 200:
+            text = text[:position].strip()
+    if title and title not in text[:300]:
+        text = f"{title}\n{text}"
+    return scrub_links(text)
+
+
+def collect_elelana(skip):
+    response = fetch_raw(ELELANA_BASE + "/", timeout=15)
+    if response is None or not response.ok:
+        code = "no answer" if response is None else f"HTTP {response.status_code}"
+        print(f"elelanajobs: skipped this run ({code})")
+        return []
+    urls = []
+    soup = BeautifulSoup(response.text, "html.parser")
+    for a in soup.find_all("a", href=True):
+        href = a["href"].split("#")[0].split("?")[0]
+        if (ELELANA_JOB.match(href) or ELELANA_POST.match(href)) and href not in urls:
+            urls.append(href)
+    feed = fetch(ELELANA_BASE + "/feed/", quiet=True)  # a few more recent posts, if the feed works
+    if feed:
+        for post in ejh_parse_feed(feed):
+            if ELELANA_POST.match(post["url"]) and post["url"] not in urls:
+                urls.append(post["url"])
+    print(f"elelanajobs: {len(urls)} job links found")
+    items = []
+    for url in urls:
+        if skip(url):
+            continue
+        page = fetch(url)
+        time.sleep(1.5)
+        if not page:
+            continue
+        text = elelana_text(page)
+        if len(text) > 200:
+            items.append({"source_url": url, "source_name": "elelanajobs.com", "text": text})
+        if len(items) >= MAX_PER_SOURCE:
+            break
+    print(f"elelanajobs: {len(items)} new")
+    return items
+
+
+# ---------- HaHuJobs (job list pages and job pages are plain HTML) ----------
+HAHU_ID = re.compile(r"/jobs/([A-Za-z0-9]{10,24})$")
+HAHU_MAX_PAGES = int(os.environ.get("HAHU_MAX_PAGES", "25") or 25)
+HAHU_MAX_AGE_DAYS = int(os.environ.get("HAHU_MAX_AGE_DAYS", "3") or 3)
+HAHU_CUT = ("Related Jobs", "Advertisement", "Powered by")
+DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def is_read_more(tag):
+    return tag.name == "a" and tag.get("href") and tag.get_text(strip=True).lower() == "read more"
+
+
+def hahu_cards(page):
+    """Return {job_id: card_node} for every job on a list page."""
+    soup = BeautifulSoup(page, "html.parser")
+    cards = {}
+    for a in soup.find_all(is_read_more):
+        match = HAHU_ID.search(a["href"].split("?")[0].rstrip("/"))
+        if not match:
+            continue
+        node = a  # climb up until the parent holds more than one job: that is the card
+        while node.parent is not None and len(node.parent.find_all(is_read_more)) <= 1:
+            node = node.parent
+        cards[match.group(1)] = node
+    return cards, soup
+
+
+def hahu_card_info(card):
+    """Pull title, company, dates and the employer's contact details out of one card."""
+    title_tag = card.find(["h3", "h2"])
+    title = title_tag.get_text(" ", strip=True) if title_tag else ""
+    company = ""
+    for a in card.find_all("a", href=True):
+        if "/companies/" in a["href"] and a.get_text(strip=True):
+            company = a.get_text(" ", strip=True)
+            break
+    add_link_urls(card)
+    text = card.get_text(" ")[:6000]
+    dates = DATE.findall(text)
+    deadline = dates[0] if dates else ""
+    posted = dates[1] if len(dates) > 1 else ""
+    emails = [e for e in uniq(EMAIL.findall(text)) if "hahu" not in e.lower()]
+    phones = uniq(p.strip() for p in PHONE.findall(text))
+    return {"title": title, "company": company, "deadline": deadline, "posted": posted,
+            "emails": emails, "phones": phones}
+
+
+def hahu_age_days(posted):
+    try:
+        day = dt.date.fromisoformat(posted)
+    except ValueError:
+        return 0  # no posted date: treat as new
+    return (dt.datetime.now(dt.timezone.utc).date() - day).days
+
+
+def hahu_detail_text(page, info):
+    soup = BeautifulSoup(page, "html.parser")
+    for tag in soup(["script", "style", "nav", "footer", "header", "form", "noscript"]):
+        tag.decompose()
+    add_link_urls(soup)
+    body = re.sub(r"\n\s*\n+", "\n", soup.get_text("\n")).strip()
+    start = body.find("Share Job")  # everything before it is menus and sector blurbs
+    if start != -1:
+        body = body[start:]
+    for marker in HAHU_CUT:
+        position = body.find(marker)
+        if position > 200:
+            body = body[:position].strip()
+    lines = [info["title"], f"Employer: {info['company']}" if info["company"] else "",
+             f"Deadline: {info['deadline']}" if info["deadline"] else "",
+             f"Employer email: {', '.join(info['emails'])}" if info["emails"] else "",
+             f"Employer phone: {', '.join(info['phones'])}" if info["phones"] else ""]
+    head = "\n".join(line for line in lines if line)
+    return scrub_links(f"{head}\n\n{body}")
+
+
+def collect_hahu(skip):
+    response = fetch_raw(HAHU_BASE + "/jobs?page=1", timeout=20)
+    if response is None or not response.ok:
+        code = "no answer" if response is None else f"HTTP {response.status_code}"
+        print(f"hahu: skipped this run ({code})")
+        return []
+    pages = [response.text]
+    last = 1
+    soup = BeautifulSoup(response.text, "html.parser")
+    for a in soup.find_all("a", href=True):
+        match = re.search(r"jobs\?page=(\d+)$", a["href"])
+        if match:
+            last = max(last, int(match.group(1)))
+    last = min(last, HAHU_MAX_PAGES)
+    for number in range(2, last + 1):  # the list is sorted by deadline, so new jobs are on any page
+        time.sleep(1)
+        page = fetch(f"{HAHU_BASE}/jobs?page={number}", quiet=True)
+        if not page:
+            print(f"hahu: stopped reading the list at page {number}")
+            break
+        pages.append(page)
+
+    candidates = []
+    for page in pages:
+        cards, _ = hahu_cards(page)
+        for job_id, card in cards.items():
+            url = f"{HAHU_BASE}/jobs/{job_id}"
+            if skip(url) or any(c[0] == url for c in candidates):
+                continue
+            info = hahu_card_info(card)
+            age = hahu_age_days(info["posted"])
+            if age <= HAHU_MAX_AGE_DAYS:
+                candidates.append((url, age, info))
+    candidates.sort(key=lambda c: c[1])  # newest first
+    print(f"hahu: {len(candidates)} new jobs posted in the last {HAHU_MAX_AGE_DAYS} days")
+
+    items = []
+    for url, _, info in candidates:
+        page = fetch(url, quiet=True)
+        time.sleep(1.5)
+        if not page:
+            continue
+        text = hahu_detail_text(page, info)
+        if len(text) > 200:
+            items.append({"source_url": url, "source_name": "hahu.jobs", "text": text})
+        if len(items) >= MAX_PER_SOURCE:
+            break
+    print(f"hahu: {len(items)} new")
+    return items
+
+
+# ---------- Ethiopian Reporter Jobs (WordPress job plugin, job pages are /jobs/<number>/) ----------
+REPORTER_CUT = ("Similar Jobs", "Related Jobs", "Share this", "Login to your account", "Career Advice")
+
+
+def collect_reporterjobs(skip):
+    response = fetch_raw(REPORTER_JOBS_BASE + "/", timeout=15)
+    if response is None or not response.ok:
+        code = "no answer" if response is None else f"HTTP {response.status_code}"
+        print(f"reporterjobs: skipped this run ({code})")
+        return []
+    page = htmllib.unescape(response.text)
+    ids = []
+    match = re.search(r'"post__in"\s*:\s*\[([^\]]*)\]', page)  # all published job ids, newest first
+    if match:
+        ids = re.findall(r"\d{4,8}", match.group(1))
+    for found in re.findall(r"/jobs/(\d{4,8})/", page):  # fallback: the links on the home page
+        if found not in ids:
+            ids.append(found)
+    ids = ids[:60]
+    print(f"reporterjobs: {len(ids)} job ids found")
+    items = []
+    for job_id in ids:
+        url = f"{REPORTER_JOBS_BASE}/jobs/{job_id}/"
+        if skip(url):
+            continue
+        job_page = fetch(url, quiet=True)
+        time.sleep(1.5)
+        if not job_page:
+            continue
+        text = scrub_links(page_to_text(job_page, cut=REPORTER_CUT))
+        if len(text) > 200:
+            items.append({"source_url": url, "source_name": "ethiopianreporterjobs.com", "text": text})
+        if len(items) >= MAX_PER_SOURCE:
+            break
+    print(f"reporterjobs: {len(items)} new")
+    return items
+
+
 # ---------- Public Telegram channels (web preview page, no login) ----------
 def collect_telegram(channel, skip):
     page = fetch(f"https://t.me/s/{channel}")
@@ -248,6 +523,12 @@ def collect_all(skip):
             lists.append(collect_palmjobs(skip))
         elif name == "ethiojobshub":
             lists.append(collect_ethiojobshub(skip))
+        elif name == "elelanajobs":
+            lists.append(collect_elelana(skip))
+        elif name == "hahu":
+            lists.append(collect_hahu(skip))
+        elif name == "reporterjobs":
+            lists.append(collect_reporterjobs(skip))
         else:
             lists.append(collect_telegram(name, skip))
     # mix the sources so one source cannot use all the AI calls of a run
@@ -289,7 +570,25 @@ def probe():
         links = {a["href"].split("#")[0] for a in soup.select("h2 a[href], h3 a[href]")}
         print("   post links on the home page:", len([u for u in links if ejh_is_post(u)]))
 
-    for channel in [n for n in enabled_sources() if n not in ("palmjobs", "ethiojobshub")]:
+    print("\n=== new websites ===")
+    page = show(ELELANA_BASE + "/", lines=0)
+    if page:
+        soup = BeautifulSoup(page, "html.parser")
+        links = {a["href"].split("#")[0].split("?")[0] for a in soup.find_all("a", href=True)}
+        print("   elelana job links:", len([u for u in links if ELELANA_JOB.match(u) or ELELANA_POST.match(u)]))
+    page = show(HAHU_BASE + "/jobs?page=1", lines=0)
+    if page:
+        cards, _ = hahu_cards(page)
+        print("   hahu job cards on page 1:", len(cards))
+        for job_id, card in list(cards.items())[:3]:
+            print("   sample:", job_id, hahu_card_info(card))
+    page = show(REPORTER_JOBS_BASE + "/", lines=0)
+    if page:
+        found = re.search(r'"post__in"\s*:\s*\[([^\]]*)\]', htmllib.unescape(page))
+        print("   reporter job ids in the home page data:", len(re.findall(r"\d{4,8}", found.group(1))) if found else 0)
+
+    for channel in [n for n in enabled_sources()
+                    if n not in ("palmjobs", "ethiojobshub", "elelanajobs", "hahu", "reporterjobs")]:
         page = show(f"https://t.me/s/{channel}", lines=0)
         if page:
             print("   messages found:", page.count("tgme_widget_message_wrap"))
