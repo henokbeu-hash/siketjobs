@@ -10,6 +10,7 @@ import os
 import re
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from itertools import zip_longest
 from urllib.parse import urlparse
 
@@ -29,13 +30,14 @@ REPORTER_JOBS_BASE = "https://www.ethiopianreporterjobs.com"
 # ethiojobshub are websites, every other name is a public Telegram channel).
 DEFAULT_SOURCES = "elelanajobs,hahu,reporterjobs,palmjobs,ethio_job_vacancy1,geezjobs_ethiopia"
 MAX_PER_SOURCE = 15
+SOURCE_BUDGET_SECONDS = int(os.environ.get("SOURCE_BUDGET_SECONDS", "90") or 90)  # one slow site can never use the whole run
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 
 def fetch(url, quiet=False):
     try:
-        r = requests.get(url, headers=HEADERS, timeout=30)
+        r = requests.get(url, headers=HEADERS, timeout=(8, 20))
     except requests.RequestException as e:
         if not quiet:
             print(f"  network error for {url}: {type(e).__name__}")
@@ -50,7 +52,7 @@ def fetch(url, quiet=False):
 def fetch_raw(url, timeout=20):
     """Like fetch() but returns the whole response (or None), so the caller can read the status."""
     try:
-        return requests.get(url, headers=HEADERS, timeout=timeout)
+        return requests.get(url, headers=HEADERS, timeout=(8, timeout))
     except requests.RequestException as e:
         print(f"  network error for {url}: {type(e).__name__}")
         return None
@@ -113,7 +115,11 @@ def collect_palmjobs(skip):
                 ids.append(match.group(1))
     print(f"palmjobs: {len(ids)} job links found")
     items = []
+    deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
     for job_id in ids:
+        if time.monotonic() > deadline:
+            print("palmjobs: time budget reached")
+            break
         url = f"{PALM_BASE}/jobs/{job_id}"
         if skip(url):
             continue
@@ -303,7 +309,11 @@ def collect_elelana(skip):
                 urls.append(post["url"])
     print(f"elelanajobs: {len(urls)} job links found")
     items = []
+    deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
     for url in urls:
+        if time.monotonic() > deadline:
+            print("elelanajobs: time budget reached")
+            break
         if skip(url):
             continue
         page = fetch(url)
@@ -327,36 +337,53 @@ HAHU_CUT = ("Related Jobs", "Advertisement", "Powered by")
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
-def is_read_more(tag):
-    return tag.name == "a" and tag.get("href") and tag.get_text(strip=True).lower() == "read more"
+def hahu_job_ids(soup):
+    """Job ids in the order of the page, taken from the 'Read More' links."""
+    ids = []
+    for a in soup.find_all("a", href=True):
+        if a.get_text(strip=True).lower() != "read more":
+            continue
+        match = HAHU_ID.search(a["href"].split("?")[0].rstrip("/"))
+        if match and match.group(1) not in ids:
+            ids.append(match.group(1))
+    return ids
 
 
 def hahu_cards(page):
-    """Return {job_id: card_node} for every job on a list page."""
+    """Return {job_id: card_text} for one list page. Works on the page TEXT: every card starts
+    with its own job id on a line of its own, so it does not matter how the HTML is nested."""
     soup = BeautifulSoup(page, "html.parser")
-    cards = {}
-    for a in soup.find_all(is_read_more):
-        match = HAHU_ID.search(a["href"].split("?")[0].rstrip("/"))
-        if not match:
-            continue
-        node = a  # climb up until the parent holds more than one job: that is the card
-        while node.parent is not None and len(node.parent.find_all(is_read_more)) <= 1:
-            node = node.parent
-        cards[match.group(1)] = node
-    return cards, soup
+    ids = hahu_job_ids(soup)
+    add_link_urls(soup)
+    text = soup.get_text("\n")
+    lines = [line.strip() for line in text.splitlines()]
+    position = {}
+    for index, line in enumerate(lines):
+        if line in ids and line not in position:
+            position[line] = index
+    order = sorted(position.items(), key=lambda item: item[1])
+    cards = {job_id: "" for job_id in ids}
+    for number, (job_id, start) in enumerate(order):
+        end = order[number + 1][1] if number + 1 < len(order) else len(lines)
+        cards[job_id] = "\n".join(line for line in lines[start:end] if line)[:6000]
+    return cards
 
 
-def hahu_card_info(card):
-    """Pull title, company, dates and the employer's contact details out of one card."""
-    title_tag = card.find(["h3", "h2"])
-    title = title_tag.get_text(" ", strip=True) if title_tag else ""
-    company = ""
-    for a in card.find_all("a", href=True):
-        if "/companies/" in a["href"] and a.get_text(strip=True):
-            company = a.get_text(" ", strip=True)
+def hahu_card_info(text):
+    """Pull title, company, dates and the employer's contact details out of one card's text."""
+    lines = text.splitlines()
+    title = ""
+    for index, line in enumerate(lines):
+        if line.lower().startswith("explore more") and index + 1 < len(lines):
+            title = lines[index + 1]  # the title comes right after the company block
             break
-    add_link_urls(card)
-    text = card.get_text(" ")[:6000]
+    company = ""
+    for index, line in enumerate(lines):
+        if line.lower() == "n.a" or EMAIL.fullmatch(line.strip("[]() ")):
+            continue
+        if index >= 3 and "hiring organization" not in line.lower() and "[" not in line and len(line) > 2:
+            company = line
+            break
     dates = DATE.findall(text)
     deadline = dates[0] if dates else ""
     posted = dates[1] if len(dates) > 1 else ""
@@ -378,6 +405,7 @@ def hahu_detail_text(page, info):
     soup = BeautifulSoup(page, "html.parser")
     for tag in soup(["script", "style", "nav", "footer", "header", "form", "noscript"]):
         tag.decompose()
+    heading = soup.find("h3") or soup.find("h1")
     add_link_urls(soup)
     body = re.sub(r"\n\s*\n+", "\n", soup.get_text("\n")).strip()
     start = body.find("Share Job")  # everything before it is menus and sector blurbs
@@ -387,7 +415,8 @@ def hahu_detail_text(page, info):
         position = body.find(marker)
         if position > 200:
             body = body[:position].strip()
-    lines = [info["title"], f"Employer: {info['company']}" if info["company"] else "",
+    title = info["title"] or (heading.get_text(" ", strip=True) if heading else "")
+    lines = [title, f"Employer: {info['company']}" if info["company"] else "",
              f"Deadline: {info['deadline']}" if info["deadline"] else "",
              f"Employer email: {', '.join(info['emails'])}" if info["emails"] else "",
              f"Employer phone: {', '.join(info['phones'])}" if info["phones"] else ""]
@@ -396,6 +425,7 @@ def hahu_detail_text(page, info):
 
 
 def collect_hahu(skip):
+    started = time.monotonic()
     response = fetch_raw(HAHU_BASE + "/jobs?page=1", timeout=20)
     if response is None or not response.ok:
         code = "no answer" if response is None else f"HTTP {response.status_code}"
@@ -409,22 +439,22 @@ def collect_hahu(skip):
         if match:
             last = max(last, int(match.group(1)))
     last = min(last, HAHU_MAX_PAGES)
-    for number in range(2, last + 1):  # the list is sorted by deadline, so new jobs are on any page
-        time.sleep(1)
-        page = fetch(f"{HAHU_BASE}/jobs?page={number}", quiet=True)
-        if not page:
-            print(f"hahu: stopped reading the list at page {number}")
-            break
-        pages.append(page)
+    # the list is sorted by deadline, so new jobs can be on any page: read the pages 4 at a time
+    urls = [f"{HAHU_BASE}/jobs?page={number}" for number in range(2, last + 1)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for page in pool.map(lambda u: fetch(u, quiet=True), urls):
+            if page:
+                pages.append(page)
+    print(f"hahu: read {len(pages)} list pages in {time.monotonic() - started:.0f}s")
 
-    candidates = []
+    candidates, seen = [], set()
     for page in pages:
-        cards, _ = hahu_cards(page)
-        for job_id, card in cards.items():
+        for job_id, text in hahu_cards(page).items():
             url = f"{HAHU_BASE}/jobs/{job_id}"
-            if skip(url) or any(c[0] == url for c in candidates):
+            if url in seen or skip(url):
                 continue
-            info = hahu_card_info(card)
+            seen.add(url)
+            info = hahu_card_info(text)
             age = hahu_age_days(info["posted"])
             if age <= HAHU_MAX_AGE_DAYS:
                 candidates.append((url, age, info))
@@ -432,9 +462,13 @@ def collect_hahu(skip):
     print(f"hahu: {len(candidates)} new jobs posted in the last {HAHU_MAX_AGE_DAYS} days")
 
     items = []
+    deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
     for url, _, info in candidates:
+        if time.monotonic() > deadline:
+            print("hahu: time budget reached")
+            break
         page = fetch(url, quiet=True)
-        time.sleep(1.5)
+        time.sleep(1)
         if not page:
             continue
         text = hahu_detail_text(page, info)
@@ -467,7 +501,11 @@ def collect_reporterjobs(skip):
     ids = ids[:60]
     print(f"reporterjobs: {len(ids)} job ids found")
     items = []
+    deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
     for job_id in ids:
+        if time.monotonic() > deadline:
+            print("reporterjobs: time budget reached")
+            break
         url = f"{REPORTER_JOBS_BASE}/jobs/{job_id}/"
         if skip(url):
             continue
@@ -519,6 +557,7 @@ def collect_all(skip):
     print("Sources:", ", ".join(names))
     lists = []
     for name in names:
+        print(f"--- {name} ---", flush=True)
         if name == "palmjobs":
             lists.append(collect_palmjobs(skip))
         elif name == "ethiojobshub":
@@ -578,10 +617,11 @@ def probe():
         print("   elelana job links:", len([u for u in links if ELELANA_JOB.match(u) or ELELANA_POST.match(u)]))
     page = show(HAHU_BASE + "/jobs?page=1", lines=0)
     if page:
-        cards, _ = hahu_cards(page)
-        print("   hahu job cards on page 1:", len(cards))
-        for job_id, card in list(cards.items())[:3]:
-            print("   sample:", job_id, hahu_card_info(card))
+        cards = hahu_cards(page)
+        print("   hahu job cards on page 1:", len(cards), "| with a posted date:",
+              len([t for t in cards.values() if len(DATE.findall(t)) > 1]))
+        for job_id, text in list(cards.items())[:3]:
+            print("   sample:", job_id, hahu_card_info(text))
     page = show(REPORTER_JOBS_BASE + "/", lines=0)
     if page:
         found = re.search(r'"post__in"\s*:\s*\[([^\]]*)\]', htmllib.unescape(page))
