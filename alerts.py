@@ -173,10 +173,13 @@ def short(text, limit):
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def build_digest(jobs, site_url):
+def build_digest(jobs, site_url, instant=False):
     shown = jobs[:MAX_JOBS_IN_DIGEST]
     count = len(jobs)
-    lines = [f"☀️ <b>Good morning! {count} new job{'s' if count != 1 else ''} for you on Siket Jobs</b>", ""]
+    plural = "s" if count != 1 else ""
+    heading = (f"🔔 <b>{count} new job{plural} for you on Siket Jobs</b>" if instant
+               else f"☀️ <b>Good morning! {count} new job{plural} for you on Siket Jobs</b>")
+    lines = [heading, ""]
     for job in shown:
         link = f"{site_url}/jobs/{job['slug']}"
         lines.append(f'• <a href="{escape(link, quote=True)}">{escape(short(job["title"], 90))}</a>')
