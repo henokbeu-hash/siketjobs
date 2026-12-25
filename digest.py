@@ -65,14 +65,18 @@ def fetch_subscribers():
         if len(batch) < 200:
             break
         page += 1
-    subscribers, skipped = [], {}
+    subscribers, skipped, fields = [], {}, {}
     for user in users:
         sub, reason = alerts.subscriber_from_user(user)
         if sub:
             subscribers.append(sub)
-        elif reason != "not a job seeker":
+        else:
             skipped[reason] = skipped.get(reason, 0) + 1
+        for bucket in ("app_metadata", "user_metadata"):  # field NAMES only, never the values
+            for key in user.get(bucket) or {}:
+                fields[f"{bucket}.{key}"] = fields.get(f"{bucket}.{key}", 0) + 1
     print(f"Users: {len(users)} | subscribers: {len(subscribers)} | skipped: {skipped or 'none'}")
+    print("Fields found on users (name: how many users):", dict(sorted(fields.items())))
     return subscribers
 
 
