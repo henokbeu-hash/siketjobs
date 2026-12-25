@@ -5,7 +5,8 @@ the categories (and location) they chose. Runs as its own workflow, so it never 
 job-posting bot.
 
 Needs (GitHub Secrets): TELEGRAM_BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY (the sb_secret key).
-Optional: SITE_URL, ADMIN_CHAT_ID, DIGEST_ONLY_CHAT_ID, DM_MAX_AGE_DAYS.
+Optional: SITE_URL, ADMIN_CHAT_ID, DIGEST_ONLY_CHAT_ID, DM_MAX_AGE_DAYS,
+ALERT_STYLE=instant (message says "new jobs", sent right after a live run) or morning (default).
 DRY_RUN=true only prints who would get what and sends nothing.
 """
 import datetime as dt
@@ -25,6 +26,7 @@ ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "").strip()
 DIGEST_ONLY_CHAT_ID = os.environ.get("DIGEST_ONLY_CHAT_ID", "").strip()  # test: send to ONE chat
 DM_MAX_AGE_DAYS = int(os.environ.get("DM_MAX_AGE_DAYS", "2") or 2)
 DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() == "true"
+INSTANT = os.environ.get("ALERT_STYLE", "morning").strip().lower() == "instant"
 
 SB_HEADERS = {"apikey": SB_KEY, "Content-Type": "application/json"}
 
@@ -149,14 +151,20 @@ def send_dm(chat_id, text):
 
 
 def main():
-    print("DRY RUN: nothing will be sent." if DRY_RUN else "Sending personal alerts.")
+    print("DRY RUN: nothing will be sent." if DRY_RUN else
+          f"Sending personal alerts ({'instant' if INSTANT else 'morning'}).")
+    fresh, stale_ids = fetch_digest_jobs()
+    print(f"Jobs for this digest: {len(fresh)} (skipped as old or expired: {len(stale_ids)})")
+    if not fresh:  # nothing new: do not even load the users
+        if stale_ids and not DRY_RUN and not DIGEST_ONLY_CHAT_ID:
+            mark_dm_sent(stale_ids)
+        print("No new jobs to send.")
+        return
     subscribers = fetch_subscribers()
     if DIGEST_ONLY_CHAT_ID:
         subscribers = [s for s in subscribers if s["chat_id"] == DIGEST_ONLY_CHAT_ID]
         print(f"TEST: only the chat set in DIGEST_ONLY_CHAT_ID ({len(subscribers)} found). "
               "Jobs will NOT be marked as sent.")
-    fresh, stale_ids = fetch_digest_jobs()
-    print(f"Jobs for this digest: {len(fresh)} (skipped as old or expired: {len(stale_ids)})")
 
     counts = {"ok": 0, "blocked": 0, "no_chat": 0, "error": 0, "no_match": 0}
     attempts = 0
@@ -172,7 +180,7 @@ def main():
                   "; ".join(j["title"] for j in matched[:5]))
             continue
         attempts += 1
-        counts[send_dm(sub["chat_id"], alerts.build_digest(matched, SITE_URL))] += 1
+        counts[send_dm(sub["chat_id"], alerts.build_digest(matched, SITE_URL, instant=INSTANT))] += 1
         time.sleep(0.1)  # far below Telegram's limit of about 30 messages per second
 
     print("Digest done.", counts, "(dry run)" if DRY_RUN else "")
@@ -183,8 +191,8 @@ def main():
         send_admin("Morning digest failed: no DM could be sent. Check the bot token.")
         return
     mark_dm_sent([j["id"] for j in fresh] + stale_ids)
-    if counts["blocked"] or counts["no_chat"] or counts["error"]:
-        send_admin(
+    if not INSTANT and (counts["blocked"] or counts["no_chat"] or counts["error"]):
+        send_admin(  # the daily run reports problems; instant runs stay quiet
             f"Morning digest: sent {counts['ok']}, blocked the bot {counts['blocked']}, "
             f"never pressed Start {counts['no_chat']}, errors {counts['error']}."
         )
