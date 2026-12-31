@@ -26,9 +26,10 @@ ELELANA_BASE = "https://elelanajobs.com"
 HAHU_BASE = "https://hahu.jobs"
 REPORTER_JOBS_BASE = "https://www.ethiopianreporterjobs.com"
 # Default sources. Change them without editing code: set the GitHub variable ENABLED_SOURCES,
-# for example  hahu,elelanajobs  (the names elelanajobs, hahu, reporterjobs, palmjobs and
+# for example  hahu,elelanajobs  (the names employers, elelanajobs, hahu, reporterjobs, palmjobs and
 # ethiojobshub are websites, every other name is a public Telegram channel).
-DEFAULT_SOURCES = "elelanajobs,hahu,reporterjobs,palmjobs,ethio_job_vacancy1,geezjobs_ethiopia"
+# Not used: palmjobs and reporterjobs (they refuse the bot), geezjobs_ethiopia (never says how to apply).
+DEFAULT_SOURCES = "employers,hahu,elelanajobs,effoyjobs,ethio_job_vacancy1"
 MAX_PER_SOURCE = 15
 SOURCE_BUDGET_SECONDS = int(os.environ.get("SOURCE_BUDGET_SECONDS", "90") or 90)  # one slow site can never use the whole run
 
@@ -331,9 +332,9 @@ def collect_elelana(skip):
 
 # ---------- HaHuJobs (job list pages and job pages are plain HTML) ----------
 HAHU_ID = re.compile(r"/jobs/([A-Za-z0-9]{10,24})$")
-HAHU_MAX_PAGES = int(os.environ.get("HAHU_MAX_PAGES", "25") or 25)
+HAHU_MAX_PAGES = int(os.environ.get("HAHU_MAX_PAGES", "40") or 40)
 HAHU_MAX_AGE_DAYS = int(os.environ.get("HAHU_MAX_AGE_DAYS", "3") or 3)
-HAHU_CUT = ("Related Jobs", "Advertisement", "Powered by")
+HAHU_MAX_PER_RUN = int(os.environ.get("HAHU_MAX_PER_RUN", "10") or 10)
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
@@ -341,7 +342,7 @@ def hahu_job_ids(soup):
     """Job ids in the order of the page, taken from the 'Read More' links."""
     ids = []
     for a in soup.find_all("a", href=True):
-        if a.get_text(strip=True).lower() != "read more":
+        if not a.get_text(" ", strip=True).lower().startswith("read more"):  # "Read More about <title>"
             continue
         match = HAHU_ID.search(a["href"].split("?")[0].rstrip("/"))
         if match and match.group(1) not in ids:
@@ -379,7 +380,7 @@ def hahu_card_info(text):
             break
     company = ""
     for index, line in enumerate(lines):
-        if line.lower() == "n.a" or EMAIL.fullmatch(line.strip("[]() ")):
+        if line.lower() in ("n.a", "save") or DATE.fullmatch(line) or EMAIL.fullmatch(line.strip("[]() ")):
             continue
         if index >= 3 and "hiring organization" not in line.lower() and "[" not in line and len(line) > 2:
             company = line
@@ -401,22 +402,14 @@ def hahu_age_days(posted):
     return (dt.datetime.now(dt.timezone.utc).date() - day).days
 
 
-def hahu_detail_text(page, info):
-    soup = BeautifulSoup(page, "html.parser")
-    for tag in soup(["script", "style", "nav", "footer", "header", "form", "noscript"]):
-        tag.decompose()
-    heading = soup.find("h3") or soup.find("h1")
-    add_link_urls(soup)
-    body = re.sub(r"\n\s*\n+", "\n", soup.get_text("\n")).strip()
-    start = body.find("Share Job")  # everything before it is menus and sector blurbs
-    if start != -1:
-        body = body[start:]
-    for marker in HAHU_CUT:
-        position = body.find(marker)
-        if position > 200:
-            body = body[:position].strip()
-    title = info["title"] or (heading.get_text(" ", strip=True) if heading else "")
-    lines = [title, f"Employer: {info['company']}" if info["company"] else "",
+OTHER_BOARDS = re.compile(r"geez\s?jobs|ethio\s?jobs|palm\s?jobs|elelana|harmee\s?jobs|reporter\s?jobs|effoy", re.I)
+
+
+def hahu_text(card, info):
+    """The card on the list page has the full text; the job page itself only shows a short part."""
+    body = card[card.lower().find("explore more") + len("explore more"):]
+    body = re.split(r"\nread more", body, flags=re.I)[0].strip()
+    lines = [info["title"], f"Employer: {info['company']}" if info["company"] else "",
              f"Deadline: {info['deadline']}" if info["deadline"] else "",
              f"Employer email: {', '.join(info['emails'])}" if info["emails"] else "",
              f"Employer phone: {', '.join(info['phones'])}" if info["phones"] else ""]
@@ -447,35 +440,41 @@ def collect_hahu(skip):
                 pages.append(page)
     print(f"hahu: read {len(pages)} list pages in {time.monotonic() - started:.0f}s")
 
-    candidates, seen = [], set()
+    own = {name.lower() for _, _, name in EMPLOYERS}  # these come straight from the employer
+    candidates, seen, no_contact = [], set(), 0
     for page in pages:
-        for job_id, text in hahu_cards(page).items():
-            url = f"{HAHU_BASE}/jobs/{job_id}"
-            if url in seen or skip(url):
+        for job_id, card in hahu_cards(page).items():
+            if job_id in seen:
                 continue
-            seen.add(url)
-            info = hahu_card_info(text)
+            seen.add(job_id)
+            info = hahu_card_info(card)
             age = hahu_age_days(info["posted"])
-            if age <= HAHU_MAX_AGE_DAYS:
-                candidates.append((url, age, info))
+            if age > HAHU_MAX_AGE_DAYS or info["company"].lower() in own:
+                continue
+            if OTHER_BOARDS.search(" ".join([info["company"], *info["emails"]])):
+                continue  # posted there by another job board
+            if not (info["emails"] or info["phones"]):
+                no_contact += 1
+                continue
+            candidates.append((f"{HAHU_BASE}/jobs/{job_id}", age, info, card))
     candidates.sort(key=lambda c: c[1])  # newest first
-    print(f"hahu: {len(candidates)} new jobs posted in the last {HAHU_MAX_AGE_DAYS} days")
+    print(f"hahu: {len(seen)} jobs read, {len(candidates)} from the last {HAHU_MAX_AGE_DAYS} days with the "
+          f"employer's own contact ({no_contact} without contact)")
+    if not seen:
+        print("hahu: WARNING no jobs could be read, the site's layout may have changed")
 
-    items = []
+    items, per_company = [], {}
     deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
-    for url, _, info in candidates:
-        if time.monotonic() > deadline:
-            print("hahu: time budget reached")
+    for url, _, info, card in candidates:
+        if len(items) >= HAHU_MAX_PER_RUN or time.monotonic() > deadline:
             break
-        page = fetch(url, quiet=True)
-        time.sleep(1)
-        if not page:
+        company = info["company"].lower()
+        if per_company.get(company, 0) >= 2 or skip(url):  # not many jobs of one employer at once
             continue
-        text = hahu_detail_text(page, info)
+        text = hahu_text(card, info)
         if len(text) > 200:
             items.append({"source_url": url, "source_name": "hahu.jobs", "text": text})
-        if len(items) >= MAX_PER_SOURCE:
-            break
+            per_company[company] = per_company.get(company, 0) + 1
     print(f"hahu: {len(items)} new")
     return items
 
@@ -519,6 +518,89 @@ def collect_reporterjobs(skip):
         if len(items) >= MAX_PER_SOURCE:
             break
     print(f"reporterjobs: {len(items)} new")
+    return items
+
+
+# ---------- Employers' own career pages (public job feeds of Greenhouse, Lever and Ashby) ----------
+# The employer publishes these jobs itself, so the apply link always goes to the employer.
+# (system, name in the web address, employer name). Add more employers here.
+EMPLOYERS = [
+    ("greenhouse", "oneacrefund", "One Acre Fund"),
+    ("greenhouse", "canonical", "Canonical"),
+    ("ashby", "supabase", "Supabase"),
+    ("ashby", "oyster", "Oyster"),
+    ("lever", "superside", "Superside"),
+    ("lever", "toptal", "Toptal"),
+]
+EMPLOYER_FEEDS = {
+    "greenhouse": "https://boards-api.greenhouse.io/v1/boards/{}/jobs?content=true",
+    "lever": "https://api.lever.co/v0/postings/{}?mode=json",
+    "ashby": "https://api.ashbyhq.com/posting-api/job-board/{}",
+}
+MAX_REMOTE_PER_RUN = int(os.environ.get("MAX_REMOTE_PER_RUN", "2") or 2)  # remote jobs never fill the site
+REMOTE_MAX_AGE_DAYS = 30
+IN_ETHIOPIA = re.compile(r"ethiopia|addis ababa", re.I)
+# Only places that clearly include Ethiopia. "EMEA" or "Remote - US" is not enough.
+OPEN_TO_ALL = re.compile(r"worldwide|anywhere|\bglobal\b|(?:home based|remote)\W+africa", re.I)
+
+
+def employer_jobs(system, data):
+    """The three feeds in one shape: title, place, url, date, text."""
+    if system == "greenhouse":
+        return [{"title": j["title"], "place": j["location"]["name"], "url": j["absolute_url"],
+                 "date": j.get("first_published") or j.get("updated_at") or "",
+                 "text": html_to_plain(htmllib.unescape(j.get("content") or ""))} for j in data["jobs"]]
+    if system == "lever":
+        return [{"title": j["text"], "place": (j.get("categories") or {}).get("location") or "",
+                 "url": j["hostedUrl"],
+                 "date": dt.datetime.fromtimestamp(j.get("createdAt", 0) / 1000, dt.timezone.utc).isoformat(),
+                 "text": "\n".join([j.get("descriptionPlain") or ""]
+                                   + [f"{part['text']}\n{html_to_plain(part['content'])}"
+                                      for part in j.get("lists") or []])} for j in data]
+    return [{"title": j["title"], "place": j.get("location") or "", "url": j["jobUrl"],
+             "date": j.get("publishedAt") or "", "text": j.get("descriptionPlain") or ""}
+            for j in data["jobs"] if j.get("isListed", True)]
+
+
+def collect_employers(skip):
+    local, remote = [], []
+    oldest = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=REMOTE_MAX_AGE_DAYS)).date().isoformat()
+    for system, board, employer in EMPLOYERS:
+        response = fetch_raw(EMPLOYER_FEEDS[system].format(board))
+        try:
+            jobs = employer_jobs(system, response.json()) if response is not None and response.ok else []
+        except (ValueError, KeyError, TypeError) as e:
+            print(f"employers: {employer} could not be read ({type(e).__name__})")
+            continue
+        found = []
+        for job in sorted(jobs, key=lambda j: j["date"], reverse=True):
+            here = bool(IN_ETHIOPIA.search(job["place"]))
+            if not here and not (OPEN_TO_ALL.search(job["place"]) and job["date"][:10] >= oldest):
+                continue
+            place = job["place"].strip() if here else "Remote (Worldwide)"
+            if len(place) > 60:  # a long list of countries
+                place = "Ethiopia and other countries"
+            found.append((here, {
+                "source_url": job["url"], "source_name": f"employer:{employer}",
+                "apply_link": job["url"], "location": place,
+                "text": f"{job['title']}\nEmployer: {employer}\nLocation: {place}\n"
+                        f"Apply online: {job['url']}\n\n{job['text']}"}))
+        print(f"employers: {employer}: {len(found)} open to people in Ethiopia")
+        local += [item for here, item in found if here]
+        remote.append([item for here, item in found if not here])
+    items = []
+    for item in local:
+        if len(items) < MAX_PER_SOURCE and not skip(item["source_url"]):
+            items.append(item)
+    # one remote job per employer in turn, so one big employer cannot fill the site
+    count = 0
+    for item in (i for group in zip_longest(*remote) for i in group if i):
+        if count >= MAX_REMOTE_PER_RUN:
+            break
+        if not skip(item["source_url"]):
+            items.append(item)
+            count += 1
+    print(f"employers: {len(items)} new ({count} remote)")
     return items
 
 
@@ -566,6 +648,8 @@ def collect_all(skip):
             lists.append(collect_elelana(skip))
         elif name == "hahu":
             lists.append(collect_hahu(skip))
+        elif name == "employers":
+            lists.append(collect_employers(skip))
         elif name == "reporterjobs":
             lists.append(collect_reporterjobs(skip))
         else:
@@ -628,7 +712,7 @@ def probe():
         print("   reporter job ids in the home page data:", len(re.findall(r"\d{4,8}", found.group(1))) if found else 0)
 
     for channel in [n for n in enabled_sources()
-                    if n not in ("palmjobs", "ethiojobshub", "elelanajobs", "hahu", "reporterjobs")]:
+                    if n not in ("palmjobs", "ethiojobshub", "elelanajobs", "hahu", "reporterjobs", "employers")]:
         page = show(f"https://t.me/s/{channel}", lines=0)
         if page:
             print("   messages found:", page.count("tgme_widget_message_wrap"))

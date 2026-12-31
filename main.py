@@ -55,7 +55,7 @@ MODELS = [
 ]
 
 MAX_POSTS_PER_RUN = 10
-MAX_AI_CALLS_PER_RUN = 15  # protects the free AI limit; the rest waits for the next run
+MAX_AI_CALLS_PER_RUN = 20  # protects the free AI limit; the rest waits for the next run
 MAX_JOBS_PER_POST = 15  # one announcement (for example a bank) can list many positions
 MAX_TEXT_CHARS = 16000  # long posts keep their START and their END (apply details are at the end)
 
@@ -77,6 +77,8 @@ BLOCKED_DOMAINS = [
     "bit.ly", "tinyurl.com", "wa.me", "whatsapp.com",
     "ethiojobshub.com", "etcareers.com",
     "harmeejobs.com", "elelanajobs.com", "hahujobs.io",
+    "effoysira.com", "afriworket.com", "ethioworks.com", "habeshanjobs.com", "sewaseweth.com",
+    "zemenjobs.com", "kebenajobs.com",
 ]
 # Names of other job boards are removed from any text.
 BLOCKED_NAMES = [
@@ -84,6 +86,7 @@ BLOCKED_NAMES = [
     "ethiopian reporter jobs", "ethiopianreporterjobs", "hahu jobs", "hahujobs",
     "ethiojobshub", "ethio jobs hub", "etcareers", "et careers",
     "harmee jobs", "harmeejobs", "elelanajobs", "elelana jobs", "ele lanajobs",
+    "effoysira", "effoy sira", "effoyjobs", "effoy jobs", "afriwork", "habeshan jobs", "habeshanjobs",
 ]
 SCAM_WORDS = [
     "registration fee", "processing fee", "pay a fee", "send money",
@@ -316,6 +319,21 @@ def is_blocked(value):
         return False
     domain = domain_of(value)
     return any(domain == b or domain.endswith("." + b) for b in BLOCKED_DOMAINS)
+
+
+PHONE_RE = re.compile(r"(?<![\d-])(?:\+?251|0)[\s-]?[1-9](?:[\s-]?\d){7,8}(?!\d)")
+IN_PERSON_RE = re.compile(
+    r"in person|p\.?\s?o\.?\s?box|\bfloor\b|kebele|woreda|sub-?\s?city|\bbring\b|submit (?:to|at|your)|send (?:to|your)"
+    r"|በአካል|ቢሮ|ፎቅ|ክፍለ ከተማ|ወረዳ|ስልክ", re.I)
+
+
+def may_have_apply_details(text):
+    """False when a post only leads to another job board, so no AI call is wasted on it."""
+    if PHONE_RE.search(text) or IN_PERSON_RE.search(text):
+        return True
+    if any(not is_blocked(e.split("@")[1]) for e in re.findall(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", text)):
+        return True
+    return any(not is_blocked(u.rstrip(".,;")) for u in re.findall(r"https?://[^\s)>\]\"']+", text))
 
 
 def clean_text(value):
@@ -715,8 +733,9 @@ def post_pending():
 
 
 # ---------- Main ----------
-def process_text(text):
-    """Text -> ([(clean job, reject reason), ...], ai_failed). One post can hold many jobs."""
+def process_text(text, apply_link=None, location=None):
+    """Text -> ([(clean job, reject reason), ...], ai_failed). One post can hold many jobs.
+    apply_link and location are known already for jobs from an employer's own career page."""
     raw_list = call_gemini(text)
     time.sleep(4)  # be gentle with free-tier limits
     if raw_list is None:
@@ -727,6 +746,9 @@ def process_text(text):
         job = clean_job(raw)
         if job and not job["official_apply_link"] and len(links) == 1:
             job["official_apply_link"] = links[0]
+        if job and apply_link:
+            job["official_apply_link"] = apply_link
+            job["location"] = location or job["location"]
         results.append((job, validate(job)))
     return results, False
 
@@ -763,11 +785,20 @@ def run_test():
 
 
 def run_live():
-    raw_jobs = collect_real()
+    raw_jobs = []
+    skipped = 0
+    for item in collect_real():
+        if may_have_apply_details(item["text"]):
+            raw_jobs.append(item)
+        else:  # the same answer every time, so do not look at it again
+            mark_seen(item["source_url"])
+            skipped += 1
+    print(f"Skipped {skipped} posts that only lead to another job board")
     print(f"Texts to process: {len(raw_jobs)}")
     stats = {"saved": 0, "duplicate": 0, "rejected": 0, "ai_failed": 0}
     for item in raw_jobs[:MAX_AI_CALLS_PER_RUN]:
-        results, failed = process_text(item["text"])
+        results, failed = process_text(
+            item["text"], item.get("apply_link"), item.get("location"))
         if failed:
             stats["ai_failed"] += 1
             continue  # not marked as seen, so it is tried again next run
