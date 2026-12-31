@@ -5,7 +5,7 @@ styles). You can add more by putting TEXT-FREE background pictures (png / jpg / 
 assets/templates/ : the bot puts the job text on top of them and adds them to the rotation.
 
 Files used (all optional except the fonts):
-  assets/Poppins-*.ttf     fonts
+  Poppins-*.ttf            fonts (here or in assets/)
   assets/logo.png          your Siket Jobs logo (transparent PNG)
   assets/logos/*.png       employer logos, named like  commercial-bank-of-ethiopia.png
   assets/templates/*       background pictures with no text
@@ -34,7 +34,7 @@ SLATE = (71, 85, 105)
 LIGHT = (248, 250, 252)         # #F8FAFC
 WHITE = (255, 255, 255)
 
-TG_HANDLE = os.environ.get("TELEGRAM_HANDLE", "@siketjobs")
+TG_HANDLE = os.environ.get("TELEGRAM_HANDLE", "@siketjob")
 
 FONT_NAMES = {
     "bold": ["Poppins-Bold.ttf"],
@@ -50,7 +50,8 @@ FALLBACKS = {
 
 # ---------- small helpers ----------
 def font(weight, size):
-    paths = [os.path.join(ASSETS, n) for n in FONT_NAMES[weight]] + [FALLBACKS[weight]]
+    paths = [os.path.join(folder, n) for n in FONT_NAMES[weight] for folder in (ASSETS, HERE)]
+    paths.append(FALLBACKS[weight])
     for path in paths:
         if os.path.exists(path):
             try:
@@ -82,12 +83,13 @@ def wrap(draw, text, fnt, max_width):
     return lines
 
 
-def fit(draw, text, weight, max_width, max_lines, start, stop):
-    """Biggest font size (start down to stop) where the text fits in max_lines lines."""
+def fit(draw, text, weight, max_width, max_lines, start, stop, max_height=SIZE):
+    """Biggest font size (start down to stop) where the text fits in max_lines lines.
+    max_height leaves room for what comes under the text."""
     for size in range(start, stop - 1, -2):
         fnt = font(weight, size)
         lines = wrap(draw, text, fnt, max_width)
-        if len(lines) <= max_lines:
+        if len(lines) <= max_lines and len(lines) * int(size * 1.22) <= max_height:
             return fnt, lines
     fnt = font(weight, stop)
     lines = wrap(draw, text, fnt, max_width)[:max_lines]
@@ -248,7 +250,7 @@ def design_classic(job, site):
     if category and category != "Other":
         draw.text((x0, y), str(category).upper(), font=font("semibold", 30), fill=PRIMARY)
         y += 64
-    fnt, lines = fit(draw, job["title"], "bold", max_w, 3, 88, 44)
+    fnt, lines = fit(draw, job["title"], "bold", max_w, 3, 88, 44, max_height=229)
     y = draw_lines(draw, lines, fnt, x0, y, NAVY) + 34
     y = employer_row(img, draw, job, x0, y, max_w, 120, PRIMARY, start=42, stop=30)
     if job.get("location"):
@@ -309,18 +311,18 @@ def design_clean(job, site):
     draw.arc([1000, -60, 1640, 580], start=145, end=235, fill=LIME, width=10)
 
     logo_plain(img, draw, 70, 62, 84)
-    draw.rounded_rectangle([70, 200, 70 + 250, 200 + 54], radius=27, fill=LIME)
-    letterspaced(draw, (70, 206), "NEW VACANCY", font("semibold", 26), NAVY, gap=5, center=70 + 125)
+    draw.rounded_rectangle([70, 200, 70 + 300, 200 + 54], radius=27, fill=LIME)
+    letterspaced(draw, (70, 206), "NEW VACANCY", font("semibold", 26), NAVY, gap=5, center=70 + 150)
 
     category = job.get("category")
-    y = 340
+    y = 300
     if category and category != "Other":
         draw.text((70, y), str(category).upper(), font=font("semibold", 30), fill=PRIMARY)
         y += 58
-    fnt, lines = fit(draw, job["title"], "bold", 880, 3, 96, 46)
-    y = draw_lines(draw, lines, fnt, 70, y, NAVY) + 36
+    fnt, lines = fit(draw, job["title"], "bold", 880, 3, 96, 46, max_height=228)
+    y = draw_lines(draw, lines, fnt, 70, y, NAVY) + 30
     y = employer_row(img, draw, job, 70, y, 900, 128, SLATE, start=44, stop=30)
-    y += 52
+    y += 40
 
     chip_font = font("semibold", 32)
     x, row_h = 70, 0
@@ -436,7 +438,7 @@ def design_navy(job, site):
     draw.rectangle([70, 196, 150, 204], fill=LIME)
     letterspaced(draw, (70, 218), "NEW VACANCY", font("semibold", 30), LIME, gap=8)
 
-    fnt, lines = fit(draw, job["title"], "bold", 900, 3, 96, 46)
+    fnt, lines = fit(draw, job["title"], "bold", 900, 3, 96, 46, max_height=243)
     y = draw_lines(draw, lines, fnt, 70, 280, WHITE) + 30
 
     panel_h = 148

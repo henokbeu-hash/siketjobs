@@ -49,7 +49,7 @@ jobs:
           FACEBOOK_PAGE_ID: ${{ secrets.FACEBOOK_PAGE_ID }}
           FACEBOOK_PAGE_ACCESS_TOKEN: ${{ secrets.FACEBOOK_PAGE_ACCESS_TOKEN }}
           FACEBOOK_API_VERSION: ${{ vars.FACEBOOK_API_VERSION || 'v25.0' }}
-          TELEGRAM_HANDLE: ${{ vars.TELEGRAM_HANDLE || '@siketjobs' }}
+          TELEGRAM_HANDLE: ${{ vars.TELEGRAM_HANDLE || '@siketjob' }}
           SITE_URL: ${{ vars.SITE_URL || 'https://siketjobs.et' }}
           AUTO_PUBLISH: ${{ vars.AUTO_PUBLISH || 'false' }}
           ENABLED_SOURCES: ${{ vars.ENABLED_SOURCES || 'elelanajobs,hahu,reporterjobs,palmjobs,ethio_job_vacancy1,geezjobs_ethiopia' }}
