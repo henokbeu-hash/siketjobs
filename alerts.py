@@ -1,4 +1,4 @@
-"""Personal Telegram job alerts: who gets which job, and the text of the morning digest.
+"""Personal Telegram job alerts: who gets which job, and the text of the message.
 
 Rules (so nobody is spammed):
  - only job seekers who chose categories get alerts (no categories = no alerts)
@@ -8,9 +8,10 @@ Rules (so nobody is spammed):
 """
 import datetime as dt
 import re
-from html import escape
+from html import escape, unescape
 
 MAX_JOBS_IN_DIGEST = 8
+MAX_CAPTION = 1024  # Telegram allows no more text under a picture
 
 # A keyword that ends with $ must match as a whole word. Others match the start of a word
 # (bank -> banking, banker). Words of 3 letters or less always match as whole words.
@@ -134,6 +135,12 @@ def get_meta(user, key):
     return None
 
 
+def first_name(user):
+    """The first name, or "" when the person gave none (never a part of the email address)."""
+    words = str(get_meta(user, "full_name") or "").split()
+    return short(words[0], 30) if words and "@" not in words[0] else ""
+
+
 def subscriber_from_user(user):
     """Return (subscriber or None, reason it was skipped)."""
     if get_meta(user, "account_type") != "job_seeker":
@@ -155,17 +162,43 @@ def subscriber_from_user(user):
     return {
         "id": str(user.get("id", "")),
         "chat_id": chat_id,
+        "name": first_name(user),
         "categories": categories,
         "location": get_meta(user, "preferred_location") or "",
     }, None
 
 
-# ---------- the morning message ----------
-def pretty_date(value):
+# ---------- the message ----------
+ETHIOPIA = dt.timezone(dt.timedelta(hours=3))
+
+
+def greeting(now, name=""):
+    """Good morning / afternoon / evening by the clock in Ethiopia, with the person's name."""
+    hour = now.astimezone(ETHIOPIA).hour
+    if 5 <= hour < 12:
+        words = "Good morning"
+    elif 12 <= hour < 17:
+        words = "Good afternoon"
+    elif 17 <= hour < 22:
+        words = "Good evening"
+    else:
+        words = "Hello"
+    return f"{words}, {name}" if name else words
+
+
+def closing_text(value, now):
     try:
-        return dt.date.fromisoformat(str(value)[:10]).strftime("%d %b %Y").lstrip("0")
+        day = dt.date.fromisoformat(str(value)[:10])
     except (ValueError, TypeError):
-        return "Not stated"
+        return "No closing date given"
+    left = (day - now.astimezone(ETHIOPIA).date()).days
+    if left == 0:
+        return "Closes today"
+    if left == 1:
+        return "Closes tomorrow"
+    if 1 < left <= 7:
+        return f"Closes in {left} days"
+    return "Closes " + day.strftime("%d %b %Y").lstrip("0")
 
 
 def short(text, limit):
@@ -173,25 +206,41 @@ def short(text, limit):
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def build_digest(jobs, site_url, instant=False):
-    shown = jobs[:MAX_JOBS_IN_DIGEST]
+def visible_length(html):
+    """How Telegram counts: without the tags and links, and most emoji count as two."""
+    return len(unescape(re.sub(r"<[^>]+>", "", html)).encode("utf-16-le")) // 2
+
+
+def build_digest(jobs, site_url, name="", now=None):
+    """The text under the banner: as many jobs as fit, at most MAX_JOBS_IN_DIGEST."""
+    now = now or dt.datetime.now(dt.timezone.utc)
     count = len(jobs)
-    plural = "s" if count != 1 else ""
-    heading = (f"🔔 <b>{count} new job{plural} for you on Siket Jobs</b>" if instant
-               else f"☀️ <b>Good morning! {count} new job{plural} for you on Siket Jobs</b>")
-    lines = [heading, ""]
-    for job in shown:
-        link = f"{site_url}/jobs/{job['slug']}"
-        lines.append(f'• <a href="{escape(link, quote=True)}">{escape(short(job["title"], 90))}</a>')
-        where = f" · 📍 {escape(short(job['location'], 40))}" if job.get("location") else ""
-        lines.append(f"   🏢 {escape(short(job['company'], 60))}{where}")
-        lines.append(f"   ⏰ Deadline: {escape(pretty_date(job.get('deadline')))}")
-        lines.append("")
-    if count > len(shown):
-        lines.append(f'+ {count - len(shown)} more: <a href="{escape(site_url, quote=True)}/jobs">see all jobs</a>')
-        lines.append("")
-    lines.append(
-        f'You get this because you chose Telegram alerts. '
-        f'<a href="{escape(site_url, quote=True)}/dashboard">Change your categories</a> any time.'
-    )
-    return "\n".join(lines)
+    top = (f"👋 <b>{escape(greeting(now, name))}</b>\n"
+           f"<b>{count} new job{'s' if count != 1 else ''}</b> in the fields you chose:")
+    parts = []
+    for number, job in enumerate(jobs[:MAX_JOBS_IN_DIGEST], 1):
+        link = escape(f"{site_url}/jobs/{job['slug']}", quote=True)
+        where = " · ".join(filter(None, [
+            escape(short(job.get("company"), 50)), escape(short(job.get("location"), 30))]))
+        lines = [f'<b>{number}. <a href="{link}">{escape(short(job["title"], 80))}</a></b>']
+        if where:
+            lines.append(f"🏢 {where}")
+        lines.append(f"⏰ {closing_text(job.get('deadline'), now)}")
+        parts.append("\n".join(lines))
+
+    def join(shown):
+        more = count - shown
+        end = [f"<i>And {more} more on Siket Jobs.</i>"] if more else []
+        return "\n\n".join([top, *parts[:shown], *end])
+
+    shown = len(parts)
+    while shown > 1 and visible_length(join(shown)) > MAX_CAPTION:
+        shown -= 1
+    return join(shown)
+
+
+def build_buttons(site_url):
+    return {"inline_keyboard": [
+        [{"text": "🔎 See all jobs", "url": f"{site_url}/jobs"}],
+        [{"text": "⚙️ Change or stop alerts", "url": f"{site_url}/dashboard#profile"}],
+    ]}

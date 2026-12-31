@@ -11,6 +11,10 @@ on:
         description: "true = only show who would get what (sends nothing). Use false to really send."
         type: boolean
         default: true
+      test_to_me:
+        description: "Tick this to send ONE example to the admin chat only. Nobody else gets it."
+        type: boolean
+        default: false
 
 # same name as the posting workflow, so the two never run at the same time
 concurrency:
@@ -34,6 +38,7 @@ jobs:
         env:
           # the 09:07 schedule has no inputs, so it really sends; a manual run is a dry run by default
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          TEST_TO_ADMIN: ${{ github.event.inputs.test_to_me || 'false' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}

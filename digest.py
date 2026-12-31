@@ -6,13 +6,16 @@ job-posting bot.
 
 Needs (GitHub Secrets): TELEGRAM_BOT_TOKEN, SUPABASE_URL, SUPABASE_KEY (the sb_secret key).
 Optional: SITE_URL, ADMIN_CHAT_ID, DIGEST_ONLY_CHAT_ID, DM_MAX_AGE_DAYS,
-ALERT_STYLE=instant (message says "new jobs", sent right after a live run) or morning (default).
+ALERT_STYLE=instant (sent right after a live run: no report to the admin) or morning (default).
 DRY_RUN=true only prints who would get what and sends nothing.
+TEST_TO_ADMIN=true sends one example to ADMIN_CHAT_ID and to nobody else.
 """
 import datetime as dt
+import json
 import os
 import sys
 import time
+from pathlib import Path
 
 import requests
 
@@ -25,6 +28,8 @@ SITE_URL = (os.environ.get("SITE_URL") or "https://siketjobs.et").rstrip("/")
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID", "").strip()
 DIGEST_ONLY_CHAT_ID = os.environ.get("DIGEST_ONLY_CHAT_ID", "").strip()  # test: send to ONE chat
 DM_MAX_AGE_DAYS = int(os.environ.get("DM_MAX_AGE_DAYS", "2") or 2)
+BANNER = Path(__file__).parent / "assets" / "alert-banner.png"
+TEST_TO_ADMIN = os.environ.get("TEST_TO_ADMIN", "false").strip().lower() == "true"
 DRY_RUN = os.environ.get("DRY_RUN", "false").strip().lower() == "true"
 INSTANT = os.environ.get("ALERT_STYLE", "morning").strip().lower() == "instant"
 
@@ -82,7 +87,7 @@ def fetch_subscribers():
     return subscribers
 
 
-def fetch_digest_jobs():
+def fetch_digest_jobs(only_new=True):
     """Published jobs not yet in a digest. Returns (fresh jobs, ids to mark without sending)."""
     r = requests.get(
         f"{SB_URL}/rest/v1/jobs",
@@ -90,7 +95,7 @@ def fetch_digest_jobs():
         params={
             "select": "id,slug,title,company,location,deadline,category,published_at",
             "is_published": "eq.true",
-            "dm_alerts_sent": "eq.false",
+            **({"dm_alerts_sent": "eq.false"} if only_new else {}),
             "slug": "not.is.null",
             "order": "published_at.desc",
             "limit": "300",
@@ -123,34 +128,77 @@ def mark_dm_sent(job_ids):
         r.raise_for_status()
 
 
-def send_dm(chat_id, text):
-    """Returns ok / blocked / no_chat / error."""
+def call_telegram(method, payload, photo=None):
+    """One Telegram call, tried again once when Telegram asks to wait. None = no connection."""
+    r = None
     for _ in range(2):
         try:
             r = requests.post(
-                f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                json={"chat_id": chat_id, "text": text, "parse_mode": "HTML",
-                      "disable_web_page_preview": True},
+                f"https://api.telegram.org/bot{TG_TOKEN}/{method}",
+                data=payload,
+                files={"photo": ("banner.png", photo, "image/png")} if photo else None,
                 timeout=30,
             )
         except requests.RequestException as e:
             print("Telegram network error:", type(e).__name__)
-            return "error"
-        if r.status_code == 429:
-            time.sleep(int(r.json().get("parameters", {}).get("retry_after", 10)) + 1)
-            continue
-        if r.ok:
-            return "ok"
-        if r.status_code == 403:
-            return "blocked"  # the person blocked the bot
-        if r.status_code == 400 and "chat not found" in r.text.lower():
-            return "no_chat"  # the person never pressed Start on the bot
-        print("Telegram DM error:", r.status_code, r.text[:120])
+            return None
+        if r.status_code != 429:
+            break
+        time.sleep(int(r.json().get("parameters", {}).get("retry_after", 10)) + 1)
+    return r
+
+
+banner_id = None  # Telegram's own copy of the banner, so it is uploaded only once
+
+
+def send_dm(chat_id, text):
+    """The banner with the text and buttons under it. Returns ok / blocked / no_chat / error."""
+    global banner_id
+    base = {"chat_id": chat_id, "parse_mode": "HTML",
+            "reply_markup": json.dumps(alerts.build_buttons(SITE_URL))}
+    message = {**base, "caption": text}
+    if banner_id:
+        r = call_telegram("sendPhoto", {**message, "photo": banner_id})
+    else:
+        r = call_telegram("sendPhoto", message, photo=BANNER.read_bytes())
+    if r is not None and r.status_code == 400 and "chat not found" not in r.text.lower():
+        print("Banner refused, sending text only:", r.text[:120])
+        r = call_telegram("sendMessage", {**base, "text": text, "disable_web_page_preview": "true"})
+    if r is None:
         return "error"
+    if r.ok:
+        photos = r.json().get("result", {}).get("photo")
+        if photos:
+            banner_id = photos[-1]["file_id"]
+        return "ok"
+    if r.status_code == 403:
+        return "blocked"  # the person blocked the bot
+    if r.status_code == 400 and "chat not found" in r.text.lower():
+        return "no_chat"  # the person never pressed Start on the bot
+    print("Telegram DM error:", r.status_code, r.text[:120])
     return "error"
 
 
+def send_test():
+    """The newest jobs to ADMIN_CHAT_ID and nobody else. Marks nothing as sent."""
+    if not ADMIN_CHAT_ID:
+        print("Add the secret ADMIN_CHAT_ID first.")
+        sys.exit(1)
+    jobs, _ = fetch_digest_jobs(only_new=False)
+    if not jobs:
+        print("No published jobs from the last days to show.")
+        return
+    name = next((s["name"] for s in fetch_subscribers() if s["chat_id"] == ADMIN_CHAT_ID), "")
+    result = send_dm(ADMIN_CHAT_ID, alerts.build_digest(jobs, SITE_URL, name))
+    print("Test message to the admin only:", result)
+    if result != "ok":
+        sys.exit(1)
+
+
 def main():
+    if TEST_TO_ADMIN:
+        send_test()
+        return
     print("DRY RUN: nothing will be sent." if DRY_RUN else
           f"Sending personal alerts ({'instant' if INSTANT else 'morning'}).")
     fresh, stale_ids = fetch_digest_jobs()
@@ -180,7 +228,7 @@ def main():
                   "; ".join(j["title"] for j in matched[:5]))
             continue
         attempts += 1
-        counts[send_dm(sub["chat_id"], alerts.build_digest(matched, SITE_URL, instant=INSTANT))] += 1
+        counts[send_dm(sub["chat_id"], alerts.build_digest(matched, SITE_URL, sub["name"]))] += 1
         time.sleep(0.1)  # far below Telegram's limit of about 30 messages per second
 
     print("Digest done.", counts, "(dry run)" if DRY_RUN else "")
